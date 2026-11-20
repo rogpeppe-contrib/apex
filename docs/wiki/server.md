@@ -41,8 +41,9 @@ The server reads the rest of the session through a `view: &Node` that the caller
 | `Term(id, ev)` | terminal reader, forwarded by a thread in `Server::new` | term-shard entries (progress, marks, exit); `SetPath`/`SetLabel`/`Snarf` proposals, plus window status from OSC 9;4 working and OSC 7501 reports |
 | `ProcStarted { pid, … }` | a shell thread, once the child has a pid | a `MetaOp::ProcStart` |
 | `Shell { out, err, exit, mode, … }` | a shell thread, when the child exits | `Errors`, `ReplaceRange`, `Status` proposals and a `ProcExit` |
-| `File(path)` | the `notify` watcher | `SetContent` or `Stale`; a directory relisted |
-| `Rescan` | a thread that ticks every `RESCAN` (2 s) | the same, for changes no watcher reported |
+| `File(path)` | the `notify` watcher | looks at the file, and at its directory's window, made off the server's thread (`look`) |
+| `Rescan` | a thread that ticks every `RESCAN` (2 s) | the same looks, for changes no watcher reported |
+| `Looked(l)` | a look's thread, when it is done | `SetContent` or `Stale`; a directory relisted |
 
 Sources: [crates/apex-server/src/lib.rs:41-63](crates/apex-server/src/lib.rs#L41-L63), [crates/apex-server/src/lib.rs:162-229](crates/apex-server/src/lib.rs#L162-L229), [crates/apex-server/src/lib.rs:635-820](crates/apex-server/src/lib.rs#L635-L820), [crates/apex-server/README.md:1-21](crates/apex-server/README.md#L1-L21)
 
@@ -57,7 +58,7 @@ Sources: [crates/apex-server/src/lib.rs:41-63](crates/apex-server/src/lib.rs#L41
 | `performed`, `plain` | Execs already done (so a rescan of the state does not repeat them); execs to perform without consulting the rules |
 | `running` | `Arc<Mutex<Vec<Running>>>`, the commands started and not yet finished, shared with shell threads |
 | `procs`, `profile_base` | Pending `MetaOp`s for the metalog's process record; the environment the profile was given |
-| `watches`, `subscribed`, `stamps`, `changed` | The directory watcher, extra files clients subscribed to, the rescan's last look at each file, and subscribed files that changed |
+| `watches`, `subscribed`, `stamps`, `changed`, `looking` | The directory watcher, extra files clients subscribed to, the rescan's last look at each file, subscribed files that changed, and the looks at the disk still out |
 | `put_warned` | Stale buffers that `Put` has already refused once |
 | `plumbs`, `plumb_starts` | Plumb walks in progress; verb execs waiting for the host to start their walk |
 | `asking` | The windows whose status asks for the user (done, blocked, error) as `status_flags` last saw them; `None` until its first look |
@@ -213,7 +214,7 @@ Sources: [crates/apex-server/src/lib.rs:273-360](crates/apex-server/src/lib.rs#L
 
 ### Parent directories, not files
 
-`watch::Watches` wraps a `notify` watcher. It watches the **parent directories** of open files, non-recursively, plus the directories that directory windows show. It does not watch the files themselves, because editors and `git checkout` replace files by rename, and that breaks per-file watches. `sync(files, dirs)` computes the set of directories asked for. If the set is the same as last time, it returns without touching the disk, which matters because the daemon calls it after every message. Otherwise it watches the directories that exist and unwatches the ones no longer wanted. It also records a map from canonical path to named path, because FSEvents reports `/private/var/...` for a file opened as `/var/...`. `as_named` maps an event's path back to the name the buffer uses. `is_change` drops `Access` and `Other` events: on Linux every open of a watched file is an event, including the server's own reads, and forwarding those caused a re-read loop.
+`watch::Watches` wraps a `notify` watcher. It watches the **parent directories** of open files, non-recursively, plus the directories that directory windows show. It does not watch the files themselves, because editors and `git checkout` replace files by rename, and that breaks per-file watches. `sync(files, dirs)` computes the set of directories asked for. If the set is the same as last time, it returns without touching the disk, which matters because the daemon calls it after every message. Otherwise it hands the set to its watch thread, which watches the directories that exist and unwatches the ones no longer wanted. Those calls touch the disk, and on a mount that has stopped answering they block, which must not stop the daemon (see below). The thread also records a map from canonical path to named path, because FSEvents reports `/private/var/...` for a file opened as `/var/...`. `as_named` maps an event's path back to the name the buffer uses. `is_change` drops `Access` and `Other` events: on Linux every open of a watched file is an event, including the server's own reads, and forwarding those caused a re-read loop.
 
 `Server::sync_watches` feeds `sync` with every buffer of kind `File` that is not scratch and has an absolute name, plus `subscribed` paths (files a client asked to watch with `subscribe`, used for the I/O plane's file watches, see [The I/O Plane and Pages](io-plane-and-pages.md)), plus the directories of `Dir` buffers.
 
@@ -236,7 +237,7 @@ flowchart TD
     Lead -->|"no, dirty"| LStale["BufferOp::Stale"]
 ```
 
-`file_changed` maps the path to its named form and runs `path_changed`. That function finds the non-scratch file buffer with this name, reads the file and hashes it. If the hash matches `watches.written`, the change is the server's own write and nothing happens. Otherwise it calls `content_changed`. Separately, a `Dir` window on the path's parent is relisted and passed through `content_changed` too, so a new file appears in its directory's window. When `pump` handles `File`, it also notes the path in `changed` if a client subscribed to it.
+`file_changed` maps the path to its named form. If a non-scratch file buffer has this name, it asks for a look at the file that reads it whatever its stamp says (`Read::Always`). A `Dir` window on the path's parent gets a look at its listing, so a new file appears in its directory's window. Looks come back as `ServerEvent::Looked`. `looked` notes the file's stamp and hashes what was read. If the hash matches `watches.written`, the change is the server's own write and nothing happens. Otherwise it calls `content_changed`, as it does with a directory's new listing. When `pump` handles `File`, it also notes the path in `changed` if a client subscribed to it.
 
 `content_changed` holds the rule for both:
 
@@ -248,7 +249,11 @@ The `version` on that `SetContent` is what makes this safe. It is the version **
 
 ### Rescans
 
-The watcher cannot see everything. EdenFS under Sapling changes files without inotify events, a directory may be created after it was asked for, and events get lost. So a thread sends `ServerEvent::Rescan` every two seconds. `rescan` calls `watches.recheck()` (forget the last request, so the next `sync` looks again for directories that now exist). It then relists every `Dir` window, and for every watched file compares `(mtime, len)` with the previous look in `stamps`. Only a file whose stamp moved goes through `path_changed`, and even then the content hash decides, so an unchanged file produces nothing. The first look at a file only records its stamp. A changed subscribed file goes into `changed`, which the daemon collects with `take_changed`. `a_rescan_finds_changes_no_watcher_reported` tests the whole path.
+The watcher cannot see everything. EdenFS under Sapling changes files without inotify events, a directory may be created after it was asked for, and events get lost. So a thread sends `ServerEvent::Rescan` every two seconds. `rescan` calls `watches.recheck()` (forget the last request, so the next `sync` looks again for directories that now exist). It then asks for a look at every `Dir` window's listing, and at every watched file with the `(mtime, len)` stamp from the previous look in `stamps` (`Read::IfChanged`). Only a file whose stamp moved is read, and even then the content hash decides, so an unchanged file produces nothing. The first look at a file only records its stamp, as does a look at a subscribed file no window shows. A changed subscribed file goes into `changed`, which the daemon collects with `take_changed`. `a_rescan_finds_changes_no_watcher_reported` tests the whole path.
+
+### Off the event loop
+
+The daemon handles every session's events on one thread, so what the server does of its own accord must not wait on the disk. A `stat` on a hard NFS mount whose server has gone away blocks until the server comes back, and the daemon would block with it, every session and client (issue 31). The looks above therefore run on threads of their own (`look::spawn`). `looking` holds the looks still out. A look asked for while one at the same path is out is not made then; it is remembered (the stronger of the two reads, `Read::max`) and made when the first one answers. So a dead mount costs one blocked thread per path, and the 2 s rescan does not pile up more. A file look that was out while the server wrote a file (`Server::writes`, bumped by `note_written` for Put and Edit's writes) has its text dropped and is made again: it may have read what was there before the write, and setting that would undo it. The watch thread in `watch::Watches` does the same for `is_dir`, `canonicalize` and adding watches, taking only the latest set of directories asked for. `a_file_that_blocks_holds_up_only_its_own_look` uses a FIFO with no writer as the file that does not answer. What a user asks for (Get, Put, opening a file, completion, plumbing's checks) still touches the disk on the event loop.
 
 Sources: [crates/apex-server/src/watch.rs:1-112](crates/apex-server/src/watch.rs#L1-L112), [crates/apex-server/src/lib.rs:645-652](crates/apex-server/src/lib.rs#L645-L652), [crates/apex-server/src/lib.rs:822-935](crates/apex-server/src/lib.rs#L822-L935), [crates/apex-server/src/proposal.rs:239-255](crates/apex-server/src/proposal.rs#L239-L255), [crates/apex-server/src/proposal.rs:426-428](crates/apex-server/src/proposal.rs#L426-L428), [crates/apex-server/tests/server.rs:1424](crates/apex-server/tests/server.rs#L1424), [crates/apex-server/README.md:66-71](crates/apex-server/README.md#L66-L71)
 

@@ -80,3 +80,59 @@ on its own, without holding up anything else.
 - Seen 2026-11-20 on the local daemon (up 9½ days at the time). gdb taken
   after it recovered showed every thread idle, so there was no deadlock.
   The user worked out the cause: an NFS mount that had gone away.
+
+## Fix
+
+What the server does on its own no longer touches the disk on the
+daemon's event loop:
+
+- New module `look.rs`. `look::spawn` runs a `Look` (a file's stamp and,
+  when asked, its text; or a directory's listing) on a thread of its own
+  and sends the result back as `ServerEvent::Looked`. `Read` says whether a
+  file is read: `Never` (first sighting, or a subscribed file no window
+  shows), `IfChanged(stamp)` (the rescan), or `Always` (a watcher event).
+- `Server::rescan` and `Server::file_changed` only decide what to look at,
+  from the view, and call `Server::look`. `Server::looked` turns an answer
+  into proposals as `rescan`/`path_changed` did: it notes the stamp, tells
+  a subscribed file that moved, skips our own write by hash, and runs
+  `content_changed`.
+- `Server::looking` holds the looks still out. A look asked for while one
+  at the same path is out is remembered (the stronger read, `Read::max`)
+  and made when the first answers. So a dead mount costs one blocked
+  thread per path, and the 2 s rescan doesn't pile up more.
+- A look that was out while the server wrote a file (Put, Edit's `w`;
+  counted by `Server::writes`, bumped in `note_written`) has its text
+  dropped and is made again. Otherwise a look that read the file just
+  before a Put, answering after it, would set the clean buffer back to the
+  old text, and no later rescan would put it right, since the disk then
+  has our own write. That race can't happen inline, so it's new with this
+  change.
+- `watch::Watches` has a thread of its own for `is_dir`, `canonicalize`
+  and `watch`/`unwatch`. `sync` sends it the wanted set (it acts only on
+  the latest), and `as_named` reads the canonical map the thread last
+  found.
+- `read_path` is a free function too, so a look can list a directory.
+
+Tests: `a_file_that_blocks_holds_up_only_its_own_look` (tests/server.rs)
+uses a FIFO with no writer as a file that doesn't answer. The `File` event
+and a `Rescan` for it return at once, one look is out, and the window
+gets the text once a writer comes along. Before the fix, `file_changed`
+read the FIFO inline and blocked. `a_rescan_finds_changes_no_watcher_reported`
+now waits for its looks to come back (`Server::looks_out`).
+`a_look_that_crossed_a_put_does_not_undo_it` holds back a look's answer
+across a Put and hands it in late. It fails (the buffer goes back to the
+old text) with the `writes` check taken out. Unit tests in
+`look.rs` cover when a file is read.
+
+End to end, in an isolated Xephyr (the `run-ui` skill): open a file in
+the UI, replace it with a FIFO so the watcher fires, then run `apex ls`
+three times. Old build: no answer within 5 s, each time, and the daemon
+stayed wedged (it even ignored SIGTERM). New build: answered in about
+20 ms each time, Ctrl+N still opened a window, and the daemon carried on
+once the FIFO was written.
+
+Not done: what a user asks for still touches the disk on the event loop
+(Get, Put, opening a file, Edit's `r`/`w`/`e`, `Load`/`Dump`, completion's
+`read_dir`, plumbing's existence checks). On a dead mount, such a request
+freezes the daemon until the mount answers. It no longer happens without
+anyone asking, though.

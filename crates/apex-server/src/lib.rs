@@ -14,6 +14,7 @@ pub const BUILD_ID: &str = env!("APEX_BUILD_ID");
 pub mod daemon;
 pub mod persist;
 pub mod find;
+pub mod look;
 pub mod plane;
 pub mod proposal;
 pub mod pty;
@@ -24,7 +25,7 @@ pub mod term;
 pub mod term_loop;
 pub mod watch;
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -59,6 +60,8 @@ pub enum ServerEvent {
     File(PathBuf),
     /// Time to look again without being told (`Server::rescan`).
     Rescan,
+    /// A look at the disk, made off this thread, came back (`look`).
+    Looked(look::Looked),
 }
 
 /// How often the files and directories behind windows are looked at
@@ -67,6 +70,15 @@ pub enum ServerEvent {
 /// under the mount, and inotify hears none of it), a directory made or
 /// made anew after it was watched, an event lost.
 const RESCAN: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// A look at the disk still out.
+struct Out {
+    /// `Server::writes` when it was made.
+    writes: u64,
+    /// The look to make once it answers, if another was asked for
+    /// meanwhile.
+    again: Option<look::Read>,
+}
 
 #[derive(Clone, Debug)]
 pub enum ShellMode {
@@ -256,7 +268,12 @@ pub struct Server {
     subscribed: BTreeSet<PathBuf>,
     /// Each file behind a window (or subscribed) as `rescan` last found
     /// it: when it was changed, and how long it was.
-    stamps: HashMap<PathBuf, Option<(Option<std::time::SystemTime>, u64)>>,
+    stamps: HashMap<PathBuf, look::Stamp>,
+    /// The looks still out (`Out`).
+    looking: BTreeMap<look::Look, Out>,
+    /// How many files the server has written: a look that was out across
+    /// a write may have read what was there before it.
+    writes: u64,
     /// Subscribed files that changed, for the host to report.
     changed: BTreeSet<PathBuf>,
     /// Dumps `Load` read, for the daemon to make sessions of.
@@ -331,6 +348,8 @@ impl Server {
             plumb_starts: Vec::new(),
             subscribed: BTreeSet::new(),
             stamps: HashMap::new(),
+            looking: BTreeMap::new(),
+            writes: 0,
             changed: BTreeSet::new(),
             loads: Vec::new(),
             asking: None,
@@ -385,28 +404,7 @@ impl Server {
     /// Read a file or directory listing; returns (display name, text) --
     /// a directory's name with its slash.
     pub fn read_path(&self, path: &Path) -> std::io::Result<(String, String)> {
-        let meta = std::fs::metadata(path)?;
-        if meta.is_dir() {
-            let mut entries: Vec<String> = std::fs::read_dir(path)?
-                .filter_map(|e| e.ok())
-                .map(|e| {
-                    let mut n = e.file_name().to_string_lossy().to_string();
-                    if e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-                        n.push('/');
-                    }
-                    n
-                })
-                .collect();
-            entries.sort();
-            let mut d = path.to_string_lossy().to_string();
-            if !d.ends_with('/') {
-                d.push('/');
-            }
-            Ok((d, entries.join("\n") + "\n"))
-        } else {
-            let bytes = std::fs::read(path)?;
-            Ok((path.to_string_lossy().to_string(), String::from_utf8_lossy(&bytes).to_string()))
-        }
+        read_path(path)
     }
 
     /// Propose a window of `col` on a file (or a directory listing). The
@@ -452,7 +450,7 @@ impl Server {
         let (text, runs) = if autoindent { apex_core::text::trim_trailing_blanks(&text) } else { (text, Vec::new()) };
         std::fs::write(&name, &text).map_err(|e| format!("{name}: {e}"))?;
         let hash = Text::new(&text).content_hash();
-        self.watches.written.insert(PathBuf::from(&name), hash.clone());
+        self.note_written(PathBuf::from(&name), hash.clone());
         let mut out = Vec::new();
         if renamed {
             out.push(Proposal::SetPath { window: w, path: name });
@@ -794,9 +792,10 @@ impl Server {
                 if self.subscribed.contains(&named) {
                     self.changed.insert(named);
                 }
-                props.extend(self.file_changed(view, &path));
+                self.file_changed(view, &path);
             }
-            ServerEvent::Rescan => props.extend(self.rescan(view)),
+            ServerEvent::Rescan => self.rescan(view),
+            ServerEvent::Looked(l) => props.extend(self.looked(view, l)),
             ServerEvent::Term(id, ev) => {
                 let Some(h) = self.terms.get_mut(&id) else { return props };
                 let was = h.window_place();
@@ -1006,64 +1005,124 @@ impl Server {
     /// subscribed) looked at again when its time or length moved -- the
     /// same as an event would have it, so nothing comes of what has not
     /// changed (the content's hash says) -- and the directories asked for
-    /// that were not there to watch, asked again.
-    fn rescan(&mut self, view: &Node) -> Vec<Proposal> {
+    /// that were not there to watch, asked again. The looks are made off
+    /// this thread (`look`); what they find comes back as `Looked`.
+    fn rescan(&mut self, view: &Node) {
         self.watches.recheck();
-        let mut props = Vec::new();
-        for buf in view.state.buffers.values().filter(|b| b.kind == WinKind::Dir && b.name.starts_with('/')) {
-            let dir = PathBuf::from(&buf.name);
-            if let Ok((_, listing)) = self.read_path(&dir) {
-                props.extend(self.content_changed(buf, listing));
-            }
+        let dirs: Vec<PathBuf> = view.state.buffers.values().filter(|b| b.kind == WinKind::Dir && b.name.starts_with('/')).map(|b| PathBuf::from(&b.name)).collect();
+        for d in dirs {
+            self.look(look::Look::Dir(d), look::Read::Never);
         }
-        let mut files: Vec<PathBuf> = view.state.buffers.values().filter(|b| b.kind == WinKind::File && !b.scratch && b.name.starts_with('/')).map(|b| PathBuf::from(&b.name)).collect();
-        files.extend(self.subscribed.iter().cloned());
+        let shown: BTreeSet<PathBuf> = view.state.buffers.values().filter(|b| b.kind == WinKind::File && !b.scratch && b.name.starts_with('/')).map(|b| PathBuf::from(&b.name)).collect();
+        let files: BTreeSet<PathBuf> = shown.iter().cloned().chain(self.subscribed.iter().cloned()).collect();
         self.stamps.retain(|p, _| files.contains(p));
         for p in files {
-            let now = std::fs::metadata(&p).ok().map(|m| (m.modified().ok(), m.len()));
-            match self.stamps.insert(p.clone(), now) {
-                Some(was) if was != now => {
-                    if self.subscribed.contains(&p) {
-                        self.changed.insert(p.clone());
-                    }
-                    props.extend(self.path_changed(view, &p));
-                }
-                _ => {}
-            }
+            // a file seen for the first time is only noted; one no window
+            // shows is only told of
+            let read = match self.stamps.get(&p) {
+                Some(was) if shown.contains(&p) => look::Read::IfChanged(*was),
+                _ => look::Read::Never,
+            };
+            self.look(look::Look::File(p), read);
         }
-        props
     }
 
     /// A watched path changed. A clean buffer follows the disk; a dirty one
     /// is flagged stale so `Get` appears in its tag (§9). A window on the
-    /// path's directory lists it anew the same way.
-    fn file_changed(&mut self, view: &Node, path: &Path) -> Vec<Proposal> {
-        let path = &self.watches.as_named(path);
-        let mut props = self.path_changed(view, path);
+    /// path's directory lists it anew the same way. Both are looked at off
+    /// this thread.
+    fn file_changed(&mut self, view: &Node, path: &Path) {
+        let path = self.watches.as_named(path);
+        let name = path.to_string_lossy();
+        if view.state.buffers.values().any(|b| b.name == name && b.kind == WinKind::File && !b.scratch) {
+            self.look(look::Look::File(path.clone()), look::Read::Always);
+        }
         if let Some(parent) = path.parent() {
             let mut d = parent.to_string_lossy().to_string();
             if !d.ends_with('/') {
                 d.push('/');
             }
-            if let Some(buf) = view.state.buffers.values().find(|b| b.kind == WinKind::Dir && b.name == d) {
-                if let Ok((_, listing)) = self.read_path(parent) {
-                    props.extend(self.content_changed(buf, listing));
-                }
+            if view.state.buffers.values().any(|b| b.kind == WinKind::Dir && b.name == d) {
+                self.look(look::Look::Dir(PathBuf::from(d)), look::Read::Never);
             }
         }
-        props
     }
 
-    fn path_changed(&mut self, view: &Node, path: &Path) -> Vec<Proposal> {
-        let name = path.to_string_lossy().to_string();
-        let Some(buf) = view.state.buffers.values().find(|b| b.name == name && b.kind == WinKind::File && !b.scratch) else { return Vec::new() };
-        let Ok(bytes) = std::fs::read(path) else { return Vec::new() };
-        let text = String::from_utf8_lossy(&bytes).to_string();
-        let hash = Text::new(&text).content_hash();
-        if self.watches.written.get(path) == Some(&hash) {
-            return Vec::new(); // our own write
+    /// How many looks at the disk are still out.
+    pub fn looks_out(&self) -> usize {
+        self.looking.len()
+    }
+
+    /// The server wrote `path`, as `hash`: when that comes back from the
+    /// disk, it is not a change.
+    fn note_written(&mut self, path: PathBuf, hash: String) {
+        self.watches.written.insert(path, hash);
+        self.writes += 1;
+    }
+
+    /// Look at `what` off this thread, unless a look at it is still out:
+    /// then once that one answers, with the stronger of the two reads.
+    fn look(&mut self, what: look::Look, read: look::Read) {
+        if let Some(out) = self.looking.get_mut(&what) {
+            out.again = Some(match out.again.take() {
+                Some(r) => r.max(read),
+                None => read,
+            });
+            return;
         }
-        self.content_changed(buf, text)
+        self.looking.insert(what.clone(), Out { writes: self.writes, again: None });
+        let tx = self.tx.clone();
+        look::spawn(what, read, move |l| {
+            let _ = tx.unbounded_send(ServerEvent::Looked(l));
+        });
+    }
+
+    /// A look came back: the stamp noted, a subscribed file that moved
+    /// told of, and the text a window shows set from what was read.
+    fn looked(&mut self, view: &Node, mut l: look::Looked) -> Vec<Proposal> {
+        let Some(out) = self.looking.remove(&l.look) else { return Vec::new() };
+        let mut again = out.again.map(|read| match read {
+            // asked for again while out: once more (its stamp is the one
+            // just found, for a rescan's ask)
+            look::Read::IfChanged(_) => look::Read::IfChanged(l.stamp),
+            r => r,
+        });
+        // a file read across one of our writes may hold what was there
+        // before it: of no use, and setting it would undo the write
+        // (the rescan after would see our own hash, and leave it)
+        if out.writes != self.writes && l.text.is_some() && matches!(l.look, look::Look::File(_)) {
+            l.text = None;
+            again = Some(look::Read::Always);
+        }
+        if let Some(read) = again {
+            self.look(l.look.clone(), read);
+        }
+        match l.look {
+            look::Look::Dir(d) => {
+                let name = d.to_string_lossy();
+                let Some(text) = l.text else { return Vec::new() };
+                let Some(buf) = view.state.buffers.values().find(|b| b.kind == WinKind::Dir && b.name == name) else { return Vec::new() };
+                self.content_changed(buf, text)
+            }
+            look::Look::File(p) => {
+                let tracked = self.subscribed.contains(&p) || self.stamps.contains_key(&p) || view.state.buffers.values().any(|b| b.name == *p.to_string_lossy());
+                if tracked {
+                    if let Some(was) = self.stamps.insert(p.clone(), l.stamp) {
+                        if was != l.stamp && self.subscribed.contains(&p) {
+                            self.changed.insert(p.clone());
+                        }
+                    }
+                }
+                let Some(text) = l.text else { return Vec::new() };
+                let name = p.to_string_lossy();
+                let Some(buf) = view.state.buffers.values().find(|b| b.name == name && b.kind == WinKind::File && !b.scratch) else { return Vec::new() };
+                let hash = Text::new(&text).content_hash();
+                if self.watches.written.get(&p) == Some(&hash) {
+                    return Vec::new(); // our own write
+                }
+                self.content_changed(buf, text)
+            }
+        }
     }
 
     /// What the disk now says a buffer's content is: nothing new, a
@@ -1420,7 +1479,7 @@ impl Server {
         let EditRun { ctx, exec, window: w, buffer: b, version, dir, outcome, edit, written, own_hash, refused_stale } = run;
         self.edit = edit;
         for (path, hash) in written {
-            self.watches.written.insert(path, hash);
+            self.note_written(path, hash);
         }
         if refused_stale {
             self.put_warned.insert(b);
@@ -2695,6 +2754,33 @@ pub fn undeleted(exe: &Path) -> PathBuf {
     match s.strip_suffix(" (deleted)") {
         Some(p) => PathBuf::from(p),
         None => exe.to_path_buf(),
+    }
+}
+
+/// Read a file or directory listing; returns (display name, text) -- a
+/// directory's name with its slash.
+pub fn read_path(path: &Path) -> std::io::Result<(String, String)> {
+    let meta = std::fs::metadata(path)?;
+    if meta.is_dir() {
+        let mut entries: Vec<String> = std::fs::read_dir(path)?
+            .filter_map(|e| e.ok())
+            .map(|e| {
+                let mut n = e.file_name().to_string_lossy().to_string();
+                if e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                    n.push('/');
+                }
+                n
+            })
+            .collect();
+        entries.sort();
+        let mut d = path.to_string_lossy().to_string();
+        if !d.ends_with('/') {
+            d.push('/');
+        }
+        Ok((d, entries.join("\n") + "\n"))
+    } else {
+        let bytes = std::fs::read(path)?;
+        Ok((path.to_string_lossy().to_string(), String::from_utf8_lossy(&bytes).to_string()))
     }
 }
 

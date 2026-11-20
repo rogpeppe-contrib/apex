@@ -1544,7 +1544,7 @@ fn the_alternate_screen_is_the_terminals_state() {
 /// file's new text -- and finds nothing where nothing changed.
 #[test]
 fn a_rescan_finds_changes_no_watcher_reported() {
-    let (mut log, mut node, col, mut server, _rx) = session();
+    let (mut log, mut node, col, mut server, mut rx) = session();
     let dir = std::env::temp_dir().join(format!("apex-rescan-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("a.txt"), "one\n").unwrap();
@@ -1552,18 +1552,122 @@ fn a_rescan_finds_changes_no_watcher_reported() {
     let f = perform(&mut node, &mut log, vec![server.open_file(col, None, &dir, "a.txt", None).unwrap()]).expect("the file's window");
     let text = |node: &Node, w: WindowId| node.state.window(w).ok().and_then(|x| x.body_buffer()).and_then(|b| node.state.buffer(b).ok()).map(|b| b.text.to_string()).unwrap_or_default();
     // a first look notes what is there; nothing new yet
-    assert!(server.pump(&mut log, &node, ServerEvent::Rescan).is_empty());
+    assert!(rescan(&mut server, &mut log, &node, &mut rx).is_empty());
     // changed behind the watcher's back (its events never delivered here)
     std::fs::write(dir.join("b.txt"), "").unwrap();
     std::thread::sleep(Duration::from_millis(1100)); // a modification time apart
     std::fs::write(dir.join("a.txt"), "two\n").unwrap();
-    let props = server.pump(&mut log, &node, ServerEvent::Rescan);
+    let props = rescan(&mut server, &mut log, &node, &mut rx);
     perform(&mut node, &mut log, props);
     assert!(text(&node, d).contains("b.txt"), "{:?}", text(&node, d));
     assert_eq!(text(&node, f), "two\n");
     // and again with nothing changed: nothing
-    assert!(server.pump(&mut log, &node, ServerEvent::Rescan).is_empty());
+    assert!(rescan(&mut server, &mut log, &node, &mut rx).is_empty());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A file that can't be read for now (a FIFO with no writer stands in
+/// for a mount that has stopped answering) holds up only its own look:
+/// the event naming it is handled at once, and the server goes on with
+/// the next (issue 31).
+#[test]
+fn a_file_that_blocks_holds_up_only_its_own_look() {
+    let (mut log, mut node, col, mut server, mut rx) = session();
+    let dir = std::env::temp_dir().join(format!("apex-blocked-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let fifo = dir.join("stuck");
+    let _ = std::fs::remove_file(&fifo);
+    assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+    let w = node.new_window(&mut log, col, fifo.to_str().unwrap(), "before\n").unwrap();
+    // whatever happens below, the look's thread is let go in the end
+    let release = {
+        let fifo = fifo.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(3));
+            let _ = std::fs::write(&fifo, "after\n");
+        })
+    };
+    let start = Instant::now();
+    let props = server.pump(&mut log, &node, ServerEvent::File(fifo.clone()));
+    assert!(props.is_empty());
+    let props = server.pump(&mut log, &node, ServerEvent::Rescan);
+    assert!(props.is_empty());
+    assert!(start.elapsed() < Duration::from_secs(1), "the server waited on the file: {:?}", start.elapsed());
+    assert_eq!(server.looks_out(), 1, "the file's look is out, and only once");
+    // once the file can be read, what it says arrives
+    assert!(pump_until(&mut log, &mut node, &mut server, &mut rx, |n| body_text(n, w) == "after\n"), "{:?}", body_text(&node, w));
+    release.join().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A look that read a file before the server wrote it, answering after
+/// the write: what it read is dropped and the file looked at again, so
+/// the buffer keeps what was Put rather than going back to what the look
+/// saw (which no later rescan would put right: the disk has our own
+/// write).
+#[test]
+fn a_look_that_crossed_a_put_does_not_undo_it() {
+    let (mut log, mut node, col, mut server, mut rx) = session();
+    let dir = std::env::temp_dir().join(format!("apex-crossed-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("f.txt");
+    std::fs::write(&path, "one\n").unwrap();
+    let w = open(&server, &mut log, &mut node, col, &dir, "f.txt");
+    // written from outside, and told of; the look reads "two", and its
+    // answer is held back
+    std::fs::write(&path, "two\n").unwrap();
+    assert!(server.pump(&mut log, &node, ServerEvent::File(path.clone())).is_empty());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let held = loop {
+        assert!(Instant::now() < deadline, "the look never answered");
+        match rx.try_recv() {
+            Ok(ev @ ServerEvent::Looked(_)) => break ev,
+            Ok(_) => {}
+            Err(_) => std::thread::sleep(Duration::from_millis(5)),
+        }
+    };
+    // meanwhile the window is typed in and Put
+    let b = node.state.window(w).unwrap().body_buffer().unwrap();
+    node.replace_text(&mut log, b, 0, 4, "three\n").unwrap();
+    node.exec(&mut log, ExecCtx::Window(w), "Put").unwrap();
+    poll(&mut server, &mut log, &mut node);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "three\n");
+    // the held answer, late: not set
+    let props = server.pump(&mut log, &node, held);
+    perform(&mut node, &mut log, props);
+    node.catch_up(&log).unwrap();
+    assert_eq!(body_text(&node, w), "three\n");
+    // the look made again finds our own write: nothing
+    while server.looks_out() > 0 && Instant::now() < deadline {
+        match rx.try_recv() {
+            Ok(ev @ ServerEvent::Looked(_)) => {
+                let props = server.pump(&mut log, &node, ev);
+                perform(&mut node, &mut log, props);
+            }
+            Ok(_) => {}
+            Err(_) => std::thread::sleep(Duration::from_millis(5)),
+        }
+    }
+    assert_eq!(server.looks_out(), 0);
+    assert_eq!(body_text(&node, w), "three\n");
+    assert!(!node.state.buffer(b).unwrap().dirty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A rescan, and what its looks found once they are all back. Other
+/// events (the rescan ticker's own) are dropped.
+fn rescan(server: &mut Server, log: &mut Log, node: &Node, rx: &mut UnboundedReceiver<ServerEvent>) -> Vec<Proposal> {
+    let mut props = server.pump(log, node, ServerEvent::Rescan);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while server.looks_out() > 0 && Instant::now() < deadline {
+        match rx.try_recv() {
+            Ok(ev @ ServerEvent::Looked(_)) => props.extend(server.pump(log, node, ev)),
+            Ok(_) => {}
+            Err(_) => std::thread::sleep(Duration::from_millis(5)),
+        }
+    }
+    assert_eq!(server.looks_out(), 0, "looks still out");
+    props
 }
 
 /// B3 on a word in a window: found in it, and the word is the window's
