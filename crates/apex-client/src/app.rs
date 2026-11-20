@@ -877,7 +877,18 @@ impl Acme {
     /// blank in-process log) until it shows something else. None when
     /// there is no link to keep.
     pub fn park(&mut self) -> Option<Parked> {
-        if !matches!(self.backend, Backend::Remote(_)) || !self.connected {
+        if !self.connected {
+            return None;
+        }
+        self.unhook()
+    }
+
+    /// Take this window's link off it, whether or not it is answering,
+    /// leaving the window on nothing. A link that went quiet is still
+    /// open: left on the window, it would go on being polled, and could
+    /// come back to life under a page waiting for another.
+    fn unhook(&mut self) -> Option<Parked> {
+        if !matches!(self.backend, Backend::Remote(_)) {
             return None;
         }
         let target = self.wake_target.take()?;
@@ -1656,7 +1667,7 @@ impl Acme {
         let url = self.url.clone();
         // the link it has (a stuck one, or none) goes; the pool makes
         // another, and the tab says so meanwhile
-        if let Some(mut p) = self.park() {
+        if let Some(mut p) = self.unhook() {
             p.link.close();
         }
         self.connected = false;

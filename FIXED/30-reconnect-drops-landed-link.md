@@ -69,3 +69,21 @@ the old link out and closes it, and the new link is adopted.
 
 - Found while looking into the daemon "hang" on 2026-11-20, which turned out
   to be issue 31 (an NFS mount that had gone away).
+
+## Fix
+
+The part of `Acme::park` that takes the link off the window is now a
+separate `Acme::unhook`, which doesn't care whether the link is answering.
+`park` still refuses a link that isn't `connected` (a switch or a close has
+nothing worth keeping), then calls `unhook`. `reconnect` calls `unhook`
+directly and closes what it returns, so the old link always goes and the
+window is left on the blank stand-in. With no link, `poll_remote` and
+`heartbeat` have nothing to mark connected, `connected` stays false until
+the new link is adopted, and `waiting_on` finds the window when the link
+lands.
+
+Checked in an isolated Xephyr (the `run-ui` skill): `kill -STOP` the test
+daemon for 12 s, Reconnect, wait 3 s, `kill -CONT`. Before the fix, the log
+says "attached, parked" then "shown already; not parked" and the window stays
+on "attaching to local…". After it, the log says "attached, shown" and the
+window is back on the session.

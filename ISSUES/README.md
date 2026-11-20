@@ -35,7 +35,7 @@ and a pointer to the likely code.
 | 27 | [Copying a whole-line selection in a terminal leaves off the final newline](../FIXED/27-term-line-copy-drops-newline.md) | **fixed**: a terminal copy through a line end takes its newline, unless the row soft-wrapped |
 | 28 | [Copying the same terminal text again doesn't put it back on the clipboard](../FIXED/28-term-copy-same-text-skips-clipboard.md) | **fixed**: a terminal copy now always writes the clipboard, sent to the copying UI as `ServerMsg::Clipboard` |
 | 29 | [The offline / "Apex quit while reopening…" screen redraws the whole window ten times a second](../FIXED/29-offline-screen-redraws-constantly.md) | **fixed**: the waiting page's spinner asks for its own frames while drawn, and the retry countdown redraws only when its second changes |
-| 30 | [A Reconnect over a slow link can leave the window saying "attaching to local…" for good](30-reconnect-drops-landed-link.md) | bug: the old link isn't closed, wakes up and marks the window connected, so the new link is thrown away when it lands |
+| 30 | [A Reconnect over a slow link can leave the window saying "attaching to local…" for good](../FIXED/30-reconnect-drops-landed-link.md) | **fixed**: Reconnect takes the old link off the window whether or not it answers, so it can't come back to life and the new link is adopted |
 | 31 | [A filesystem that stops answering (a dead NFS mount) freezes the whole daemon](31-dead-filesystem-blocks-daemon.md) | bug: the 2 s rescan stats open files on the daemon's only event thread, so one hung `stat` stops every session and client |
 
 Related groups: 02, 06, 07, 13, 20 (the tag's name area); 01, 10, 12, 21 (terminal
