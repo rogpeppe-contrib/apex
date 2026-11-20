@@ -39,6 +39,7 @@ and a pointer to the likely code.
 | 31 | [A filesystem that stops answering (a dead NFS mount) freezes the whole daemon](../FIXED/31-dead-filesystem-blocks-daemon.md) | **fixed**: the rescan, watcher events and watch setup look at the disk on threads of their own; a request that touches a dead mount (Get, Put, …) still blocks |
 | 32 | [Reconnect on a live link with unconfirmed edits does nothing; its question is withdrawn before it's seen](32-reconnect-question-withdrawn-while-connected.md) | bug: `link_tick` withdraws the "drop edits?" question whenever the link is `connected`, i.e. at once |
 | 33 | [A freshly attached window says it has unconfirmed edits ("a window, , the layout") when nothing has been typed](33-fresh-attach-reports-unconfirmed-edits.md) | bug: `Link::connect` starts `acked` empty, so the whole snapshot counts as unconfirmed |
+| 34 | [Asking for a file on a mount that doesn't answer freezes the whole daemon, not just that request](34-direct-file-ops-block-daemon.md) | bug: open, Get, Put, completion, plumbing's checks and the I/O plane touch the disk on the daemon's only event thread |
 
 Related groups: 02, 06, 07, 13, 20 (the tag's name area); 01, 10, 12, 21 (terminal
-mouse handling); 03, 16 (B1 sweeps past the edge of the text); 12, 17, 18, 19 (double-click expansion); 30, 32, 33 (reconnecting).
+mouse handling); 03, 16 (B1 sweeps past the edge of the text); 12, 17, 18, 19 (double-click expansion); 30, 32, 33 (reconnecting); 31, 34 (a filesystem that stops answering).
