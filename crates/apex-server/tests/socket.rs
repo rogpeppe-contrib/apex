@@ -222,6 +222,26 @@ fn a_tool_works_on_a_headless_session_and_a_ui_takes_over() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// What an attach brings is the server's already: nothing in it counts
+/// as an edit of ours the server has yet to acknowledge, until something
+/// is typed (issue 33).
+#[test]
+fn an_attach_has_nothing_unacknowledged() {
+    let sock = daemon();
+    let mut one = Remote::connect(&sock, "main", "ui").unwrap();
+    let col = one.node.state.layout.cols[0].id;
+    one.node.new_window(&mut one.log, col, "/tmp/acked", "text\n").unwrap();
+    let want = one.log.last_seq(Shard::Layout);
+    one.flush();
+    assert!(wait(&mut one, |r| r.acked(Shard::Layout) >= want));
+    let two = Remote::connect(&sock, "main", "ui").unwrap();
+    let shards: Vec<Shard> = two.log.shards().collect();
+    assert!(shards.len() > 1, "{shards:?}");
+    for shard in shards {
+        assert_eq!(two.acked(shard), two.log.last_seq(shard), "{shard:?}");
+    }
+}
+
 #[test]
 fn sessions_are_listed_and_made() {
     let sock = daemon();
@@ -233,8 +253,9 @@ fn sessions_are_listed_and_made() {
     let mut two = Remote::connect(&sock, "two", "ui").unwrap();
     let col = two.node.state.layout.cols[0].id;
     two.node.new_window(&mut two.log, col, "only-in-two", "").unwrap();
+    let want = two.log.last_seq(Shard::Layout);
     two.flush();
-    assert!(wait(&mut two, |r| r.acked(Shard::Layout) >= 1));
+    assert!(wait(&mut two, |r| r.acked(Shard::Layout) >= want));
     // "main" is untouched
     assert!(wait(&mut c, |r| r.node.state.windows.is_empty()));
 }

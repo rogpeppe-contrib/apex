@@ -59,3 +59,26 @@ until it's acknowledged.
 - `Acme::unconfirmed`: give the `Shard::Window` branch the same
   empty-name fallback as the `Shard::Buffer` branch, and perhaps use the
   directory's own name for a path ending in `/`.
+
+## Fix
+
+`Link::connect` starts `acked` as a copy of `sent`, i.e. at the snapshot's
+last sequence number for every shard: what an attach brings is the
+daemon's already. `compact_mirror` takes the minimum of what's applied,
+sent and acked for a shard this client leads, so it may now drop snapshot
+entries on the first ack, which is what a mirror is for (it holds only what
+is outstanding). `Acme::unconfirmed` names a window by the last part of
+its path with any trailing `/` taken off, and falls back to "a window" if
+that's empty, as the buffer branch did. A directory window is now "home",
+not "".
+
+Tests: `an_attach_has_nothing_unacknowledged` (tests/socket.rs) checks
+that a second UI attaching to a session with a window in it has `acked ==
+last_seq` for every shard. It fails without the fix (`Buffer(1)`: 0 vs 2).
+`sessions_are_listed_and_made` waited for `acked(Layout) >= 1`, which the
+snapshot now satisfies on its own; it now waits for the new window's own
+sequence number.
+
+In the `run-ui` harness, on a fresh session, one Ctrl+Shift+R now
+reconnects at once ("connecting…", "attached, shown"). The old build did
+nothing.

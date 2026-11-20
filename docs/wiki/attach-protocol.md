@@ -216,7 +216,7 @@ Neither log keeps history. The daemon compacts each shard up to the minimum of f
 - what the `Server`'s node has applied;
 - what every connection on the session has been sent.
 
-The mirror compacts in `compact_mirror`, run on `Entries` and on `Ack`. Its low-water mark is what the node has applied, further limited, for a shard this client leads, by what has been both sent and acked. A mirror therefore holds only what is still outstanding.
+The mirror compacts in `compact_mirror`, run on `Entries` and on `Ack`. Its low-water mark is what the node has applied, further limited, for a shard this client leads, by what has been both sent and acked. A mirror therefore holds only what is still outstanding. `acked` starts at the snapshot's sequence numbers, like `sent`: what the attach brought is the server's already.
 
 Sources: [log.rs:40-58](crates/apex-core/src/log.rs#L40-L58), [log.rs:102-148](crates/apex-core/src/log.rs#L102-L148), [log.rs:213-251](crates/apex-core/src/log.rs#L213-L251), [log.rs:380-389](crates/apex-core/src/log.rs#L380-L389), [remote.rs:21-42](crates/apex-server/src/remote.rs#L21-L42), [remote.rs:314-372](crates/apex-server/src/remote.rs#L314-L372), [remote.rs:444-480](crates/apex-server/src/remote.rs#L444-L480), [daemon.rs:650-690](crates/apex-server/src/daemon.rs#L650-L690), [daemon.rs:1513-1594](crates/apex-server/src/daemon.rs#L1513-L1594)
 

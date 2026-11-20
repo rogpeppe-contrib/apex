@@ -136,7 +136,8 @@ impl Acme {
             }
             let name = match shard {
                 Shard::Buffer(b) => self.node.state.buffer(*b).ok().map(|b| b.name.rsplit('/').next().unwrap_or(&b.name).to_string()).filter(|n| !n.is_empty()).unwrap_or_else(|| "a window".into()),
-                Shard::Window(w) => self.node.window_path(*w).rsplit('/').next().unwrap_or("a window").to_string(),
+                // a directory's path ends in a slash: its own name, then
+                Shard::Window(w) => self.node.window_path(*w).trim_end_matches('/').rsplit('/').next().filter(|n| !n.is_empty()).unwrap_or("a window").to_string(),
                 _ => "the layout".into(),
             };
             out.push((name, ahead));
