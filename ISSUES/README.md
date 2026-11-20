@@ -37,6 +37,8 @@ and a pointer to the likely code.
 | 29 | [The offline / "Apex quit while reopening…" screen redraws the whole window ten times a second](../FIXED/29-offline-screen-redraws-constantly.md) | **fixed**: the waiting page's spinner asks for its own frames while drawn, and the retry countdown redraws only when its second changes |
 | 30 | [A Reconnect over a slow link can leave the window saying "attaching to local…" for good](../FIXED/30-reconnect-drops-landed-link.md) | **fixed**: Reconnect takes the old link off the window whether or not it answers, so it can't come back to life and the new link is adopted |
 | 31 | [A filesystem that stops answering (a dead NFS mount) freezes the whole daemon](31-dead-filesystem-blocks-daemon.md) | bug: the 2 s rescan stats open files on the daemon's only event thread, so one hung `stat` stops every session and client |
+| 32 | [Reconnect on a live link with unconfirmed edits does nothing; its question is withdrawn before it's seen](32-reconnect-question-withdrawn-while-connected.md) | bug: `link_tick` withdraws the "drop edits?" question whenever the link is `connected`, i.e. at once |
+| 33 | [A freshly attached window says it has unconfirmed edits ("a window, , the layout") when nothing has been typed](33-fresh-attach-reports-unconfirmed-edits.md) | bug: `Link::connect` starts `acked` empty, so the whole snapshot counts as unconfirmed |
 
 Related groups: 02, 06, 07, 13, 20 (the tag's name area); 01, 10, 12, 21 (terminal
-mouse handling); 03, 16 (B1 sweeps past the edge of the text); 12, 17, 18, 19 (double-click expansion).
+mouse handling); 03, 16 (B1 sweeps past the edge of the text); 12, 17, 18, 19 (double-click expansion); 30, 32, 33 (reconnecting).
