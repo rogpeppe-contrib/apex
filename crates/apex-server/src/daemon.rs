@@ -10,7 +10,7 @@
 //! runs as the `SERVER` attachment), so tools can work on a headless
 //! session and a UI that attaches later takes it over.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{self, BufReader, BufWriter};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -114,6 +114,9 @@ enum Event {
     Io(u64, u32, IoUp),
     /// Time to write down the sessions that changed (`persist`).
     Save,
+    /// Disk work done off the event loop (`Daemon::disk`) finished: the
+    /// rest, done on it.
+    Then(Box<dyn FnOnce(&mut Daemon) + Send>),
 }
 
 /// What a stream's thread reports to the daemon.
@@ -230,6 +233,13 @@ pub struct Daemon {
     /// What waits for a tool being started (`PlumbRule::start`), by the
     /// session and the tool's name, in the order it came.
     held: HashMap<(u64, String), Vec<Held>>,
+    /// Plumb walks waiting on the disk, by session and walk: who asked
+    /// (`PlumbStep::Wait`).
+    plumb_askers: HashMap<(u64, u64), u64>,
+    /// Watched files being read for their streams (`file_changed`), by
+    /// path: the streams (and versions) each read after the one out is
+    /// for, in order, so every version goes out and in turn.
+    watch_reads: HashMap<PathBuf, VecDeque<Vec<(u64, u32, u64)>>>,
     /// ⌘O's listings under way, by connection and request.
     finds: HashMap<(u64, u64), crate::find::Job>,
     /// Where the sessions are kept on disk (`persist`): none, and they
@@ -297,7 +307,7 @@ impl Daemon {
                 }
             });
         }
-        let mut d = Daemon { socket: path.to_path_buf(), host_profile, sessions: BTreeMap::new(), next_session: 1, conns: HashMap::new(), pending: HashMap::new(), next_pending: 1, tool_plumbs: HashMap::new(), next_tool_plumb: 1, asks: HashMap::new(), next_relay: RELAYED, held: HashMap::new(), finds: HashMap::new(), dumps, saved: HashMap::new(), rx, tx };
+        let mut d = Daemon { socket: path.to_path_buf(), host_profile, sessions: BTreeMap::new(), next_session: 1, conns: HashMap::new(), pending: HashMap::new(), next_pending: 1, tool_plumbs: HashMap::new(), next_tool_plumb: 1, asks: HashMap::new(), next_relay: RELAYED, held: HashMap::new(), plumb_askers: HashMap::new(), watch_reads: HashMap::new(), finds: HashMap::new(), dumps, saved: HashMap::new(), rx, tx };
         if d.dumps.is_some() {
             d.restore_sessions();
             d.keep_saving();
@@ -323,6 +333,7 @@ impl Daemon {
                 Event::Msg(id, m) => d.handle(id, m),
                 Event::Gone(id) => d.gone(id),
                 Event::Io(id, stream, up) => d.io_up(id, stream, up),
+                Event::Then(f) => f(&mut d),
                 Event::Server(sid, ev) => {
                     if let Some(name) = d.name_of(sid) {
                         let s = d.sessions.get_mut(&name).unwrap();
@@ -330,6 +341,7 @@ impl Daemon {
                         let changed = s.server.take_changed();
                         let clips = s.server.take_clips();
                         d.after(&name, props);
+                        d.drive_resumed(&name);
                         for p in changed {
                             d.file_changed(sid, &p);
                         }
@@ -392,6 +404,7 @@ impl Daemon {
         let key = log.id().expect("a fresh log has its identity");
         log.set_label(label);
         let (mut server, srx) = Server::new(&log);
+        server.off_loop();
         if let Some(dir) = dir {
             server.cd(dir)?;
         }
@@ -478,6 +491,7 @@ impl Daemon {
         let mut log = Log::with_id(&key);
         log.set_label(&d.label);
         let (mut server, srx) = Server::new(&log);
+        server.off_loop();
         // (a directory gone since: the daemon's)
         if !d.cwd.is_empty() {
             let _ = server.cd(&d.cwd);
@@ -904,9 +918,14 @@ impl Daemon {
                     ExecCtx::Window(w) => Some(w),
                     _ => None,
                 };
-                props.push(match s.server.open_file(col, from, &dir, &file, None) {
-                    Ok(p) => p,
-                    Err(e) => Proposal::Errors { dir: Some(dir.to_string_lossy().to_string()), text: format!("{e}\n") },
+                // read off the event loop: a file that does not answer
+                // holds up this open, not the daemon (issue 34)
+                let errdir = dir.to_string_lossy().to_string();
+                s.server.open_file_later(col, from, &dir, &file, None, move |_, r| {
+                    vec![match r {
+                        Ok(p) => p,
+                        Err(e) => Proposal::Errors { dir: Some(errdir), text: format!("{e}\n") },
+                    }]
                 });
             }
             ClientMsg::EditOver { under, name: file } => {
@@ -915,10 +934,13 @@ impl Daemon {
                 let top = s.view.state.layout.stack_top(under);
                 let col = s.view.state.layout.column_of(top).or_else(|| s.view.state.layout.cols.last().map(|c| c.id));
                 let Some(col) = col else { return };
-                props.push(match s.server.open_file(col, Some(under), &dir, &file, None) {
-                    Ok(Proposal::OpenWindow { col, from, name, kind, text, hash, select_line, .. }) => Proposal::OpenWindow { col, from, name, kind, text, hash, select_line, cover: Some(under) },
-                    Ok(p) => p,
-                    Err(e) => Proposal::Errors { dir: Some(dir.to_string_lossy().to_string()), text: format!("{e}\n") },
+                let errdir = dir.to_string_lossy().to_string();
+                s.server.open_file_later(col, Some(under), &dir, &file, None, move |_, r| {
+                    vec![match r {
+                        Ok(Proposal::OpenWindow { col, from, name, kind, text, hash, select_line, .. }) => Proposal::OpenWindow { col, from, name, kind, text, hash, select_line, cover: Some(under) },
+                        Ok(p) => p,
+                        Err(e) => Proposal::Errors { dir: Some(errdir), text: format!("{e}\n") },
+                    }]
                 });
             }
             ClientMsg::Plumb { ctx, text, dir, edit_only, dry, at, sel, alt, reverse, verb } => {
@@ -1073,16 +1095,26 @@ impl Daemon {
                 self.finds.remove(&(id, req));
                 return;
             }
-            ClientMsg::Cd { dir } => match s.server.cd(&dir) {
-                Ok(op) => {
-                    let e = s.log.meta(op);
-                    let _ = s.view.state.apply(Shard::Meta, &e);
-                }
-                Err(text) => {
-                    self.send(id, ServerMsg::Error { text });
-                    return;
-                }
-            },
+            ClientMsg::Cd { dir } => {
+                // looked at off the event loop (issue 34)
+                let path = crate::resolve(&s.server.cwd, &dir);
+                let session = name.to_string();
+                self.disk(move || {
+                    let is_dir = path.is_dir();
+                    move |d: &mut Daemon| {
+                        if !is_dir {
+                            d.send(id, ServerMsg::Error { text: format!("cd: {}: not a directory", path.display()) });
+                            return;
+                        }
+                        let Some(s) = d.sessions.get_mut(&session) else { return };
+                        let op = s.server.cd_to(path);
+                        let e = s.log.meta(op);
+                        let _ = s.view.state.apply(Shard::Meta, &e);
+                        d.after(&session, Vec::new());
+                    }
+                });
+                return;
+            }
             ClientMsg::Kill { targets } => {
                 // signalled, and no more: their going is the record's
                 // to say (ProcExit), not a reply after a wait here
@@ -1098,8 +1130,11 @@ impl Daemon {
             ClientMsg::Candidates { view, ctx, at, prefix } => {
                 // to the asker alone: a list to choose from, not an edit
                 let dir = s.server.dir_of(&s.view, ctx);
-                let names = s.server.candidates(&dir, &prefix);
-                self.send(id, ServerMsg::Candidates(crate::proto::Candidates { view, at, prefix, names }));
+                // listed off the event loop (issue 34)
+                self.disk(move || {
+                    let names = crate::candidates(&dir, &prefix);
+                    move |d: &mut Daemon| d.send(id, ServerMsg::Candidates(crate::proto::Candidates { view, at, prefix, names }))
+                });
                 return;
             }
             ClientMsg::Propose { id: tool_id, proposal } => {
@@ -1203,13 +1238,13 @@ impl Daemon {
                 }
                 let Some(st) = c.streams.remove(&stream) else { return };
                 match st {
-                    IoStream::Put { path, body } => {
+                    IoStream::Put { path, body } => self.disk(move || {
                         let (status, text) = match std::fs::write(&path, &body) {
                             Ok(()) => (200, String::new()),
                             Err(e) => (io_status(&e), format!("{}: {e}", path.display())),
                         };
-                        self.io_finish(id, stream, status, text.into_bytes());
-                    }
+                        move |d: &mut Daemon| d.io_finish(id, stream, status, text.into_bytes())
+                    }),
                     IoStream::Watch { path, .. } => self.unwatch_unused(name, &path),
                     IoStream::Tunnel { .. } | IoStream::Fetch { .. } | IoStream::Relay { .. } => {}
                 }
@@ -1246,31 +1281,45 @@ impl Daemon {
         };
         let watch = headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("watch") && !v.is_empty() && v != "0");
         match method {
+            // files are read and written off the event loop: one that does
+            // not answer holds up its stream only (issue 34)
             "GET" if watch => {
-                let bytes = match std::fs::read(&path) {
-                    Ok(b) => b,
-                    Err(e) => return self.io_finish(id, stream, io_status(&e), format!("{}: {e}", path.display()).into_bytes()),
-                };
-                if let Some(s) = self.sessions.get_mut(name) {
-                    s.server.subscribe(&s.view, &path);
-                }
-                if let Some(c) = self.conns.get_mut(&id) {
-                    c.streams.insert(stream, IoStream::Watch { path: path.clone(), version: 1 });
-                }
-                self.send(id, ServerMsg::Io { stream, frame: IoFrame::Response { status: 200, headers: vec![("Watch".into(), "1".into())] } });
-                let frame = FileFrame { version: 1, path: path.display().to_string(), bytes };
-                self.send(id, ServerMsg::Io { stream, frame: IoFrame::Body(frame.encode()) });
-            }
-            "GET" => match std::fs::read(&path) {
-                Ok(bytes) => {
-                    self.send(id, ServerMsg::Io { stream, frame: IoFrame::Response { status: 200, headers: vec![("Content-Length".into(), bytes.len().to_string())] } });
-                    for chunk in bytes.chunks(256 * 1024) {
-                        self.send(id, ServerMsg::Io { stream, frame: IoFrame::Body(chunk.to_vec()) });
+                let name = name.to_string();
+                self.disk(move || {
+                    let r = std::fs::read(&path);
+                    move |d: &mut Daemon| {
+                        let bytes = match r {
+                            Ok(b) => b,
+                            Err(e) => return d.io_finish(id, stream, io_status(&e), format!("{}: {e}", path.display()).into_bytes()),
+                        };
+                        if !d.conns.contains_key(&id) {
+                            return; // gone meanwhile
+                        }
+                        if let Some(s) = d.sessions.get_mut(&name) {
+                            s.server.subscribe(&s.view, &path);
+                        }
+                        if let Some(c) = d.conns.get_mut(&id) {
+                            c.streams.insert(stream, IoStream::Watch { path: path.clone(), version: 1 });
+                        }
+                        d.send(id, ServerMsg::Io { stream, frame: IoFrame::Response { status: 200, headers: vec![("Watch".into(), "1".into())] } });
+                        let frame = FileFrame { version: 1, path: path.display().to_string(), bytes };
+                        d.send(id, ServerMsg::Io { stream, frame: IoFrame::Body(frame.encode()) });
                     }
-                    self.send(id, ServerMsg::Io { stream, frame: IoFrame::End });
+                });
+            }
+            "GET" => self.disk(move || {
+                let r = std::fs::read(&path);
+                move |d: &mut Daemon| match r {
+                    Ok(bytes) => {
+                        d.send(id, ServerMsg::Io { stream, frame: IoFrame::Response { status: 200, headers: vec![("Content-Length".into(), bytes.len().to_string())] } });
+                        for chunk in bytes.chunks(256 * 1024) {
+                            d.send(id, ServerMsg::Io { stream, frame: IoFrame::Body(chunk.to_vec()) });
+                        }
+                        d.send(id, ServerMsg::Io { stream, frame: IoFrame::End });
+                    }
+                    Err(e) => d.io_finish(id, stream, io_status(&e), format!("{}: {e}", path.display()).into_bytes()),
                 }
-                Err(e) => self.io_finish(id, stream, io_status(&e), format!("{}: {e}", path.display()).into_bytes()),
-            },
+            }),
             "PUT" => {
                 if let Some(c) = self.conns.get_mut(&id) {
                     c.streams.insert(stream, IoStream::Put { path, body: Vec::new() });
@@ -1498,11 +1547,48 @@ impl Daemon {
         if targets.is_empty() {
             return;
         }
-        let bytes = std::fs::read(path).unwrap_or_default();
-        for (id, stream, version) in targets {
-            let frame = FileFrame { version, path: path.display().to_string(), bytes: bytes.clone() };
-            self.send(id, ServerMsg::Io { stream, frame: IoFrame::Body(frame.encode()) });
+        // read off the event loop, after any read of it still out
+        let path = path.to_path_buf();
+        if let Some(q) = self.watch_reads.get_mut(&path) {
+            q.push_back(targets);
+            return;
         }
+        self.watch_reads.insert(path.clone(), VecDeque::new());
+        self.watch_read(path, targets);
+    }
+
+    /// Read a watched file for these streams, then the next read of it
+    /// queued meanwhile.
+    fn watch_read(&self, path: PathBuf, targets: Vec<(u64, u32, u64)>) {
+        self.disk(move || {
+            let bytes = std::fs::read(&path).unwrap_or_default();
+            move |d: &mut Daemon| {
+                for (id, stream, version) in targets {
+                    let open = d.conns.get(&id).and_then(|c| c.streams.get(&stream)).is_some_and(|st| matches!(st, IoStream::Watch { .. }));
+                    if open {
+                        let frame = FileFrame { version, path: path.display().to_string(), bytes: bytes.clone() };
+                        d.send(id, ServerMsg::Io { stream, frame: IoFrame::Body(frame.encode()) });
+                    }
+                }
+                match d.watch_reads.get_mut(&path).and_then(|q| q.pop_front()) {
+                    Some(next) => d.watch_read(path, next),
+                    None => {
+                        d.watch_reads.remove(&path);
+                    }
+                }
+            }
+        });
+    }
+
+    /// Do `work` on a thread of its own, and what it returns on the event
+    /// loop: disk work, which on a mount that does not answer would hold
+    /// up every session and client (issues 31, 34).
+    fn disk<F: FnOnce(&mut Daemon) + Send + 'static>(&self, work: impl FnOnce() -> F + Send + 'static) {
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let then = work();
+            let _ = tx.send(Event::Then(Box::new(then)));
+        });
     }
 
     /// Stop watching `path` for the session unless a stream somewhere
@@ -1617,6 +1703,17 @@ impl Daemon {
         self.drive(&name, plumb, step, asker);
     }
 
+    /// The plumb walks whose disk checks are back: on with them.
+    fn drive_resumed(&mut self, name: &str) {
+        let Some(s) = self.sessions.get_mut(name) else { return };
+        let sid = s.id;
+        for (plumb, step) in s.server.take_plumb_steps() {
+            if let Some(asker) = self.plumb_askers.remove(&(sid, plumb)) {
+                self.drive(name, plumb, step, asker);
+            }
+        }
+    }
+
     /// Carry out one step of a plumb walk, and whatever follows from it.
     fn drive(&mut self, name: &str, plumb: u64, step: PlumbStep, asker: u64) {
         let Some(s) = self.sessions.get_mut(name) else { return };
@@ -1631,6 +1728,11 @@ impl Daemon {
                 self.plumbed(asker, false, why);
             }
             PlumbStep::Trace(lines) => self.send(asker, ServerMsg::PlumbTrace { lines }),
+            // the disk is being looked at off the event loop; the next
+            // step comes from `drive_resumed`
+            PlumbStep::Wait => {
+                self.plumb_askers.insert((sid, plumb), asker);
+            }
             PlumbStep::Ask(proposal) => {
                 let pid = self.next_pending;
                 self.next_pending += 1;
@@ -1700,18 +1802,30 @@ impl Daemon {
                         eprintln!("apexd: {name}: proposal: {e}");
                     }
                 }
+                // windows opened for places to go are there now: land
+                for loc in s.server.take_lands() {
+                    let _ = s.view.land(&mut s.log, &loc);
+                }
                 // places to go whose windows are not open: open them, land
                 for loc in s.view.take_gotos() {
                     let col = s.view.state.layout.cols.first().map(|c| c.id);
                     let dir = PathBuf::from(&loc.name).parent().map(|d| d.to_path_buf()).unwrap_or_default();
-                    if let Some(col) = col {
-                        // a URL is a web window; anything else a file
-                        let p = if apex_core::is_url(&loc.name) { Ok(Proposal::open_url(col, &loc.name)) } else { s.server.open_file(col, None, &dir, &loc.name, None) };
-                        if let Ok(p) = p {
-                            let _ = proposal::apply(&mut s.view, &mut s.log, p);
-                            let _ = s.view.land(&mut s.log, &loc);
-                        }
+                    let Some(col) = col else { continue };
+                    // a URL is a web window, now; anything else a file,
+                    // read off the event loop, landed in once it is open
+                    if apex_core::is_url(&loc.name) {
+                        let _ = proposal::apply(&mut s.view, &mut s.log, Proposal::open_url(col, &loc.name));
+                        let _ = s.view.land(&mut s.log, &loc);
+                        continue;
                     }
+                    let name = loc.name.clone();
+                    s.server.open_file_later(col, None, &dir, &name, None, move |server, r| match r {
+                        Ok(p) => {
+                            server.land_later(loc);
+                            vec![p]
+                        }
+                        Err(_) => Vec::new(),
+                    });
                 }
                 // what the daemon just did may have handed the server more
                 props = s.server.poll_execs(&mut s.log, &s.view);

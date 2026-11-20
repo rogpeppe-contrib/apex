@@ -347,6 +347,14 @@ fn a_tool_takes_a_word_apex_knows_and_can_hand_it_back() {
     let elsewhere = t.offer(Rule::verb("Put").file(r"\+never$")).unwrap();
     let _ = elsewhere;
     std::fs::write(&path, "disk again\n").unwrap();
+    // the window follows the disk first (the watcher's look is off the
+    // event loop): typed over before it has, it would be stale, and Put
+    // would refuse once, as acme does
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while t.read(w).unwrap() != "disk again\n" && Instant::now() < deadline {
+        let _ = t.next_event(Some(Duration::from_millis(50)));
+    }
+    assert_eq!(t.read(w).unwrap(), "disk again\n");
     t.replace(w, 0, END, "second\n").unwrap();
     b2(&mut other, "Put");
     let deadline = Instant::now() + Duration::from_secs(5);

@@ -39,7 +39,7 @@ and a pointer to the likely code.
 | 31 | [A filesystem that stops answering (a dead NFS mount) freezes the whole daemon](../FIXED/31-dead-filesystem-blocks-daemon.md) | **fixed**: the rescan, watcher events and watch setup look at the disk on threads of their own; a request that touches a dead mount (Get, Put, …) still blocks |
 | 32 | [Reconnect on a live link with unconfirmed edits does nothing; its question is withdrawn before it's seen](../FIXED/32-reconnect-question-withdrawn-while-connected.md) | **fixed**: the "drop edits?" question stays until it's answered or the edits are acked |
 | 33 | [A freshly attached window says it has unconfirmed edits ("a window, , the layout") when nothing has been typed](../FIXED/33-fresh-attach-reports-unconfirmed-edits.md) | **fixed**: a link starts with the snapshot acknowledged, and a directory window is named by its own name |
-| 34 | [Asking for a file on a mount that doesn't answer freezes the whole daemon, not just that request](34-direct-file-ops-block-daemon.md) | bug: open, Get, Put, completion, plumbing's checks and the I/O plane touch the disk on the daemon's only event thread |
+| 34 | [Asking for a file on a mount that doesn't answer freezes the whole daemon, not just that request](../FIXED/34-direct-file-ops-block-daemon.md) | **fixed**: requests' disk work (Get, Put, opens, plumbing, completion, the I/O plane, a terminal's start) is done off the event loop, and a test guards it; a session's making still reads ~/.apex there |
 
 Related groups: 02, 06, 07, 13, 20 (the tag's name area); 01, 10, 12, 21 (terminal
 mouse handling); 03, 16 (B1 sweeps past the edge of the text); 12, 17, 18, 19 (double-click expansion); 30, 32, 33 (reconnecting); 31, 34 (a filesystem that stops answering).

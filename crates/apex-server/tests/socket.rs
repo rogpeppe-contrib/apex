@@ -222,6 +222,54 @@ fn a_tool_works_on_a_headless_session_and_a_ui_takes_over() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Opening a file that does not answer (a FIFO with no writer stands in
+/// for a dead mount) holds up that open only: another client is answered
+/// meanwhile, and the window comes once the file can be read (issue 34).
+#[test]
+fn an_open_that_blocks_leaves_the_daemon_answering() {
+    let sock = daemon();
+    let dir = std::env::temp_dir().join(format!("apex-open-blocked-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let fifo = dir.join("stuck");
+    let _ = std::fs::remove_file(&fifo);
+    assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+    let mut c = Remote::connect(&sock, "main", "ui").unwrap();
+    let col = c.node.state.layout.cols[0].id;
+    c.send(&ClientMsg::OpenFile { col, ctx: ExecCtx::Top, name: fifo.to_string_lossy().to_string() });
+    // the daemon goes on answering, here and to another client
+    let mut other = Remote::connect_as(&sock, "main", "t", AttachmentKind::Tool).unwrap();
+    other.send(&ClientMsg::ListSessions);
+    assert!(wait(&mut other, |r| r.link.sessions.is_some()), "the daemon stopped answering");
+    assert!(c.node.window_named(&fifo.to_string_lossy()).is_none(), "opened before it could be read");
+    std::fs::write(&fifo, "at last\n").unwrap();
+    assert!(wait(&mut c, |r| r.node.window_named(&fifo.to_string_lossy()).is_some()), "the window never came");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A file GET on the I/O plane of a file that does not answer holds up
+/// that stream only (issue 34).
+#[test]
+fn a_plane_read_that_blocks_leaves_the_daemon_answering() {
+    let sock = daemon();
+    let dir = std::env::temp_dir().join(format!("apex-plane-blocked-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let fifo = dir.join("stuck");
+    let _ = std::fs::remove_file(&fifo);
+    assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+    let c = Remote::connect_as(&sock, "main", "t", AttachmentKind::Tool).unwrap();
+    let plane = c.link.io_plane();
+    let url = format!("file://{}", fifo.display());
+    let fetch = std::thread::spawn(move || plane.fetch("GET", &url, &[], None, Duration::from_secs(10)));
+    std::thread::sleep(Duration::from_millis(100));
+    let mut other = Remote::connect_as(&sock, "main", "o", AttachmentKind::Tool).unwrap();
+    other.send(&ClientMsg::ListSessions);
+    assert!(wait(&mut other, |r| r.link.sessions.is_some()), "the daemon stopped answering");
+    std::fs::write(&fifo, "at last\n").unwrap();
+    let (status, _, body) = fetch.join().unwrap().unwrap();
+    assert_eq!((status, body.as_slice()), (200, b"at last\n".as_slice()));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// What an attach brings is the server's already: nothing in it counts
 /// as an edit of ours the server has yet to acknowledge, until something
 /// is typed (issue 33).

@@ -72,7 +72,7 @@ When a user B2s a word, the leader's `Node::exec` resolves it. If a rule has *cl
 `poll_execs` first calls `sync_watches`, so the watched directories follow the open buffers after every message the host handles. It then scans the view for such execs, in each window's `execs` and in the layout's `execs` (the top row and column tags). It skips any `(ctx, seq)` already in `performed` and hands the rest to `perform`. `perform` returns one of three things:
 
 - `Ok(Some(props))`: done now. `poll_execs` appends `Status { Done }`.
-- `Ok(None)`: asynchronous. The status arrives later with a `ServerEvent::Shell` or at the end of a plumb walk.
+- `Ok(None)`: asynchronous. The status arrives later with a `ServerEvent::Shell`, at the end of a plumb walk, or when an exec's disk work comes back (below).
 - `Err(reason)`: the reason goes to the directory's `+Errors`, plus `Status { Failed(reason) }`.
 
 ```mermaid
@@ -117,8 +117,10 @@ Commands run the way acme's `runproc` runs them: `SHELL -c command`. `command_sh
 
 - a terminal window: the terminal's current directory, which OSC 7 keeps up to date;
 - a URL page: the session `cwd`;
-- a window whose name ends in `/`, or whose kind is `Dir` or `Errors`, and which names an existing directory: that directory;
-- otherwise: the parent of the window's path if it exists, else the session `cwd`.
+- a window whose name ends in `/`, or whose kind is `Dir`, and is absolute: that directory;
+- otherwise: the parent of the window's path if it is absolute, else the session `cwd`.
+
+This goes by the name alone, not the disk: it runs on nearly every exec and plumb, and asking the disk there would hold up the daemon on a mount that does not answer (issue 34). A command whose directory is not there (a new file's, not made yet) runs in the session `cwd` instead; `spawn_shell_as` looks, on the shell's thread.
 
 `a_window_at_a_directory_is_in_it` checks the scratch-window-at-a-directory case, which win's shells and tool panes rely on.
 
@@ -194,7 +196,7 @@ Sources: [crates/apex-server/src/lib.rs:73-95](crates/apex-server/src/lib.rs#L73
 
 ### Get
 
-`Get` re-reads the window's file and proposes `SetContent { version: None, … }`, an unconditional replace that the leader follows with `Clean` at the new version. The dirty-window check ("asked once before reloading") happens in the leader's `Node::exec` before the exec ever reaches the server, and only if no rule has claimed `Get` (see [The Node](node.md)).
+`Get` re-reads the window's file (off the event loop, see below) and proposes `SetContent { version: None, … }`, an unconditional replace that the leader follows with `Clean` at the new version. The dirty-window check ("asked once before reloading") happens in the leader's `Node::exec` before the exec ever reaches the server, and only if no rule has claimed `Get` (see [The Node](node.md)).
 
 ### Put
 
@@ -204,7 +206,8 @@ Sources: [crates/apex-server/src/lib.rs:73-95](crates/apex-server/src/lib.rs#L73
 2. The target is the argument, or the buffer's name. Either is resolved against `dir_of` if relative, so `Put` on a window renamed `notes.txt` writes `dir/notes.txt` and the window takes the absolute path (`SetPath`).
 3. For a **stale** buffer, a `Put` with no argument fails the first time with `NAME: modified since last read` and records the buffer in `put_warned`. A second `Put` writes, as in acme.
 4. In an **autoindent** window, trailing blanks are removed first (acme's `trimspaces`, `apex_core::text::trim_trailing_blanks`). The server then proposes `PutTrimmed { runs, version, hash }`. The leader deletes those runs as one undo step and marks the buffer clean, unless the buffer has moved past `version`, in which case it stays dirty. With nothing to trim, the proposal is a plain `Clean { version, hash }`.
-5. The written content's hash is stored in `watches.written[path]` so the watcher can recognise the server's own write (below).
+5. The written content's hash is stored in `watches.written[path]` before the write, so the watcher can recognise the server's own write (below).
+6. The write itself is done off the event loop (`Server::disk`, below), after any earlier write to the same path, and the `Clean` or `PutTrimmed` is proposed when it is done. It carries the `version` Put saw, so typing meanwhile leaves the buffer dirty.
 
 `Putall` runs `put` for every dirty, named, non-scratch file window.
 
@@ -253,7 +256,7 @@ The watcher cannot see everything. EdenFS under Sapling changes files without in
 
 ### Off the event loop
 
-The daemon handles every session's events on one thread, so what the server does of its own accord must not wait on the disk. A `stat` on a hard NFS mount whose server has gone away blocks until the server comes back, and the daemon would block with it, every session and client (issue 31). The looks above therefore run on threads of their own (`look::spawn`). `looking` holds the looks still out. A look asked for while one at the same path is out is not made then; it is remembered (the stronger of the two reads, `Read::max`) and made when the first one answers. So a dead mount costs one blocked thread per path, and the 2 s rescan does not pile up more. A file look that was out while the server wrote a file (`Server::writes`, bumped by `note_written` for Put and Edit's writes) has its text dropped and is made again: it may have read what was there before the write, and setting that would undo it. The watch thread in `watch::Watches` does the same for `is_dir`, `canonicalize` and adding watches, taking only the latest set of directories asked for. `a_file_that_blocks_holds_up_only_its_own_look` uses a FIFO with no writer as the file that does not answer. What a user asks for (Get, Put, opening a file, completion, plumbing's checks) still touches the disk on the event loop.
+The daemon handles every session's events on one thread, so what the server does of its own accord must not wait on the disk. A `stat` on a hard NFS mount whose server has gone away blocks until the server comes back, and the daemon would block with it, every session and client (issue 31). The looks above therefore run on threads of their own (`look::spawn`). `looking` holds the looks still out. A look asked for while one at the same path is out is not made then; it is remembered (the stronger of the two reads, `Read::max`) and made when the first one answers. So a dead mount costs one blocked thread per path, and the 2 s rescan does not pile up more. A file look that was out while the server wrote a file (`Server::writes`, bumped by `note_written` for Put and Edit's writes) has its text dropped and is made again: it may have read what was there before the write, and setting that would undo it. The watch thread in `watch::Watches` does the same for `is_dir`, `canonicalize` and adding watches, taking only the latest set of directories asked for. `a_file_that_blocks_holds_up_only_its_own_look` uses a FIFO with no writer as the file that does not answer. What a user asks for gets the same treatment through `Server::disk`. A job runs on a thread of its own, after any job still out on the same path (so one Put is never overtaken by the next), and what it leaves comes back to the event loop as a closure, taken in by `take_done` on the next `pump` (woken by `ServerEvent::Disk`) or `poll_execs`. Get, Put, Putall, `New name`, Load and Dump do their checks on the loop, then hand their reading or writing to `exec_disk` and return `Ok(None)`. Their status follows when the last of their jobs is back (Putall has one a file). The daemon's `OpenFile`, `EditOver` and a goto's window use `open_file_later`, and a goto lands once its window is open (`land_later`, `take_lands`). `a_get_that_blocks_holds_up_only_itself`, `puts_of_one_file_land_in_order` and `an_open_that_blocks_leaves_the_daemon_answering` test this. The daemon does the same for the I/O plane's file GET and PUT, a subscribed file's new contents (one read at a time per file, so every version goes out in order), completion's listing and `apex cd`'s check, with `Daemon::disk`, whose closure comes back as `Event::Then`. A plumb walk's checks go through a per-walk cache: with `off_loop` (set by the daemon) an unknown path makes the walk return `PlumbStep::Wait`, a disk job stats it, and the walk goes on from where it stopped, its next step coming from `take_plumb_steps`. A new terminal's shell starts once a disk job has found its directory answering (spawning waits on the child's `chdir`), with what is typed meanwhile held and then given to it, and OSC 7's directory is checked the same way. `tests/no_disk_on_loop.rs` fails on any call that touches the disk in `lib.rs` or `daemon.rs` outside the functions it lists, each with why it may.
 
 Sources: [crates/apex-server/src/watch.rs:1-112](crates/apex-server/src/watch.rs#L1-L112), [crates/apex-server/src/lib.rs:645-652](crates/apex-server/src/lib.rs#L645-L652), [crates/apex-server/src/lib.rs:822-935](crates/apex-server/src/lib.rs#L822-L935), [crates/apex-server/src/proposal.rs:239-255](crates/apex-server/src/proposal.rs#L239-L255), [crates/apex-server/src/proposal.rs:426-428](crates/apex-server/src/proposal.rs#L426-L428), [crates/apex-server/tests/server.rs:1424](crates/apex-server/tests/server.rs#L1424), [crates/apex-server/README.md:66-71](crates/apex-server/README.md#L66-L71)
 

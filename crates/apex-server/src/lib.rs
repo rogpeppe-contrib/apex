@@ -25,7 +25,7 @@ pub mod term;
 pub mod term_loop;
 pub mod watch;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -62,6 +62,32 @@ pub enum ServerEvent {
     Rescan,
     /// A look at the disk, made off this thread, came back (`look`).
     Looked(look::Looked),
+    /// A request's disk work, done off this thread (`Server::disk`),
+    /// finished: the server takes it in on its next `pump` or
+    /// `poll_execs`.
+    Disk,
+}
+
+/// What a request's disk work leaves for the event loop: run there, with
+/// the server and the view as they are by then.
+pub type Finish = Box<dyn FnOnce(&mut Server, &Node) -> Vec<Proposal> + Send>;
+
+/// A request's disk work: run off the event loop (`Server::disk`).
+type Job = Box<dyn FnOnce() -> Finish + Send>;
+
+/// What an exec's disk work leaves: its proposals or its error, made on
+/// the event loop.
+type ExecFinish = Box<dyn FnOnce(&mut Server) -> Result<Vec<Proposal>, String> + Send>;
+
+/// An exec's disk work, on one path.
+type ExecJob = Box<dyn FnOnce() -> ExecFinish + Send>;
+
+/// An exec whose disk work is out: how many jobs it still waits for, and
+/// what those that finished left.
+struct Gather {
+    left: usize,
+    props: Vec<Proposal>,
+    errors: Vec<String>,
 }
 
 /// How often the files and directories behind windows are looked at
@@ -70,6 +96,13 @@ pub enum ServerEvent {
 /// under the mount, and inotify hears none of it), a directory made or
 /// made anew after it was watched, an event lost.
 const RESCAN: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Input for a terminal whose shell has not started yet.
+enum TermInput {
+    Key(TermKey),
+    Type(String),
+    Paste(String),
+}
 
 /// A look at the disk still out.
 struct Out {
@@ -274,6 +307,28 @@ pub struct Server {
     /// How many files the server has written: a look that was out across
     /// a write may have read what was there before it.
     writes: u64,
+    /// Requests' disk work out (`disk`), by path: the jobs waiting on the
+    /// one running, in order, so a Put is not overtaken by the next.
+    queued: HashMap<PathBuf, VecDeque<Job>>,
+    /// Finished disk work, for the event loop to take in (`take_done`).
+    done_tx: std::sync::mpsc::Sender<(PathBuf, Finish)>,
+    done_rx: std::sync::mpsc::Receiver<(PathBuf, Finish)>,
+    /// Execs whose disk work is out (`exec_disk`).
+    gathering: HashMap<(ExecCtx, Seq), Gather>,
+    /// Places to land once the windows opened for them are there, for the
+    /// host (`take_lands`).
+    lands: Vec<Loc>,
+    /// Plumbing's checks of the disk are made off the event loop
+    /// (`off_loop`), and a walk waits for them.
+    plumb_later: bool,
+    /// Walks' next steps, once what they waited on is back
+    /// (`take_plumb_steps`).
+    plumb_steps: Vec<(u64, PlumbStep)>,
+    /// Pending terminals whose directory is being looked at, off the
+    /// event loop, before their shell starts: true once it has answered.
+    term_dirs: HashMap<TermId, bool>,
+    /// What was typed into those terminals before their shell started.
+    held_input: HashMap<TermId, Vec<TermInput>>,
     /// Subscribed files that changed, for the host to report.
     changed: BTreeSet<PathBuf>,
     /// Dumps `Load` read, for the daemon to make sessions of.
@@ -304,6 +359,7 @@ impl Server {
                 });
             });
         }
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
         let mut node = Node::new(SERVER);
         node.catch_up(log).expect("fresh log");
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
@@ -350,6 +406,15 @@ impl Server {
             stamps: HashMap::new(),
             looking: BTreeMap::new(),
             writes: 0,
+            queued: HashMap::new(),
+            done_tx,
+            done_rx,
+            gathering: HashMap::new(),
+            lands: Vec::new(),
+            plumb_later: false,
+            plumb_steps: Vec::new(),
+            term_dirs: HashMap::new(),
+            held_input: HashMap::new(),
             changed: BTreeSet::new(),
             loads: Vec::new(),
             asking: None,
@@ -384,16 +449,15 @@ impl Server {
             }
             let name = leader.window_path(w);
             let p = Path::new(&name);
-            // a path with its slash is a directory, and the window's own:
-            // a directory's, an errors window's, and a scratch window's
-            // at one (win's shell, a tool's pane), whatever its kind
-            if (name.ends_with('/') || matches!(leader.window_kind(w), WinKind::Dir | WinKind::Errors)) && p.is_dir() {
-                return p.to_path_buf();
-            }
-            if let Some(parent) = p.parent() {
-                if parent.is_dir() {
-                    return parent.to_path_buf();
-                }
+            // from the name alone, as acme has it, not the disk: asking the
+            // disk here, on every exec and plumb, would hold up the daemon
+            // on a mount that does not answer (issue 34). A path with its
+            // slash is a directory, and the window's own: a directory's,
+            // and a scratch window's at one (win's shell, a tool's pane),
+            // whatever its kind; anything else is in its parent
+            let own = if name.ends_with('/') || leader.window_kind(w) == WinKind::Dir { Some(p) } else { p.parent() };
+            if let Some(d) = own.filter(|d| d.is_absolute()) {
+                return d.to_path_buf();
             }
         }
         self.cwd.clone()
@@ -411,13 +475,11 @@ impl Server {
     /// leader reuses a window already showing it.
     pub fn open_file(&self, col: ColumnId, from: Option<WindowId>, dir: &Path, name: &str, select_line: Option<usize>) -> Result<Proposal, String> {
         let path = resolve(dir, name);
-        let (display, text) = self.read_path(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let hash = Text::new(&text).content_hash();
-        let kind = if path.is_dir() { WinKind::Dir } else { WinKind::File };
-        Ok(Proposal::OpenWindow { col, from, name: display, kind, text, hash, select_line, cover: None })
+        open_file_now(col, from, &path, select_line).map_err(|e| format!("{}: {e}", path.display()))
     }
 
-    fn put(&mut self, view: &Node, w: WindowId, arg: Option<&str>) -> Result<Vec<Proposal>, String> {
+    /// Put's checks, made now, and its write, as a job for `exec_disk`.
+    fn put(&mut self, view: &Node, w: WindowId, arg: Option<&str>) -> Result<(PathBuf, ExecJob), String> {
         let b = view.state.window(w).map_err(|e| e.to_string())?.body_buffer().ok_or("Put: not a text window")?;
         let buf = view.state.buffer(b).map_err(|e| e.to_string())?;
         let (buf_name, text, version) = (buf.name.clone(), buf.text.to_string(), buf.version);
@@ -448,23 +510,150 @@ impl Server {
         // step of its own
         let autoindent = view.state.window(w).map(|x| x.autoindent).unwrap_or(false);
         let (text, runs) = if autoindent { apex_core::text::trim_trailing_blanks(&text) } else { (text, Vec::new()) };
-        std::fs::write(&name, &text).map_err(|e| format!("{name}: {e}"))?;
         let hash = Text::new(&text).content_hash();
+        // noted before the write, so the watcher's news of it is known for
+        // ours whenever it comes
         self.note_written(PathBuf::from(&name), hash.clone());
-        let mut out = Vec::new();
-        if renamed {
-            out.push(Proposal::SetPath { window: w, path: name });
-        }
-        out.push(if runs.is_empty() { Proposal::Clean { buffer: b, version, hash: Some(hash) } } else { Proposal::PutTrimmed { buffer: b, version, runs, hash } });
-        Ok(out)
+        let key = PathBuf::from(&name);
+        let job: ExecJob = Box::new(move || {
+            let r = std::fs::write(&name, &text).map_err(|e| format!("{name}: {e}"));
+            Box::new(move |s: &mut Server| {
+                // and counted again once it is done: a look out across it
+                // may have read what was there before
+                s.writes += 1;
+                r?;
+                let mut out = Vec::new();
+                if renamed {
+                    out.push(Proposal::SetPath { window: w, path: name });
+                }
+                // at the version Put saw: typed since, the buffer stays dirty
+                out.push(if runs.is_empty() { Proposal::Clean { buffer: b, version, hash: Some(hash) } } else { Proposal::PutTrimmed { buffer: b, version, runs, hash } });
+                Ok(out)
+            })
+        });
+        Ok((key, job))
     }
 
-    fn get(&self, view: &Node, w: WindowId) -> Result<Proposal, String> {
+    /// Get's read, as a job for `exec_disk`.
+    fn get(&self, view: &Node, w: WindowId) -> Result<(PathBuf, ExecJob), String> {
         let b = view.state.window(w).map_err(|e| e.to_string())?.body_buffer().ok_or("Get: not a text window")?;
         let name = view.state.buffer(b).map(|b| b.name.clone()).map_err(|e| e.to_string())?;
-        let (_, text) = self.read_path(Path::new(&name)).map_err(|e| format!("{name}: {e}"))?;
-        let hash = Text::new(&text).content_hash();
-        Ok(Proposal::SetContent { buffer: b, version: None, text, hash })
+        let key = PathBuf::from(&name);
+        let job: ExecJob = Box::new(move || {
+            let r = read_path(Path::new(&name)).map_err(|e| format!("{name}: {e}"));
+            Box::new(move |_: &mut Server| {
+                let (_, text) = r?;
+                let hash = Text::new(&text).content_hash();
+                Ok(vec![Proposal::SetContent { buffer: b, version: None, text, hash }])
+            })
+        });
+        Ok((key, job))
+    }
+
+    // ---- disk work off the event loop ------------------------------------------
+
+    /// Run `job` on a thread of its own, after any job still out on the
+    /// same path: what it leaves is taken in on the event loop
+    /// (`take_done`). A file that does not answer holds up its own jobs,
+    /// not the daemon (issue 34).
+    fn disk(&mut self, path: PathBuf, job: Job) {
+        if let Some(q) = self.queued.get_mut(&path) {
+            q.push_back(job);
+            return;
+        }
+        self.queued.insert(path.clone(), VecDeque::new());
+        self.start_job(path, job);
+    }
+
+    fn start_job(&self, path: PathBuf, job: Job) {
+        let (done, tx) = (self.done_tx.clone(), self.tx.clone());
+        std::thread::Builder::new()
+            .name("disk".into())
+            .spawn(move || {
+                let finish = job();
+                let _ = done.send((path, finish));
+                let _ = tx.unbounded_send(ServerEvent::Disk);
+            })
+            .expect("a thread for disk work");
+    }
+
+    /// How many paths have disk work out.
+    pub fn disk_out(&self) -> usize {
+        self.queued.len()
+    }
+
+    /// The disk work that has finished: the next job on its path started,
+    /// and what it left made into proposals.
+    fn take_done(&mut self, view: &Node) -> Vec<Proposal> {
+        let mut props = Vec::new();
+        while let Ok((path, finish)) = self.done_rx.try_recv() {
+            match self.queued.get_mut(&path).and_then(|q| q.pop_front()) {
+                Some(next) => self.start_job(path, next),
+                None => {
+                    self.queued.remove(&path);
+                }
+            }
+            props.extend(finish(self, view));
+        }
+        props
+    }
+
+    /// An exec done by disk jobs, one a path: its result and status once
+    /// the last of them is back.
+    fn exec_disk(&mut self, ctx: ExecCtx, seq: Seq, jobs: Vec<(PathBuf, ExecJob)>) {
+        self.gathering.insert((ctx, seq), Gather { left: jobs.len(), props: Vec::new(), errors: Vec::new() });
+        for (path, job) in jobs {
+            self.disk(
+                path,
+                Box::new(move || {
+                    let f = job();
+                    Box::new(move |s: &mut Server, view: &Node| {
+                        let r = f(s);
+                        s.exec_part(view, ctx, seq, r)
+                    })
+                }),
+            );
+        }
+    }
+
+    fn exec_part(&mut self, view: &Node, ctx: ExecCtx, seq: Seq, r: Result<Vec<Proposal>, String>) -> Vec<Proposal> {
+        let Some(g) = self.gathering.get_mut(&(ctx, seq)) else { return Vec::new() };
+        match r {
+            Ok(p) => g.props.extend(p),
+            Err(e) => g.errors.push(e),
+        }
+        g.left -= 1;
+        if g.left > 0 {
+            return Vec::new();
+        }
+        let g = self.gathering.remove(&(ctx, seq)).unwrap();
+        let error = (!g.errors.is_empty()).then(|| g.errors.join("\n"));
+        self.exec_result(view, ctx, seq, g.props, error)
+    }
+
+    /// Open `name` as `open_file` does, but off the event loop: `then`
+    /// makes the proposals from what it found, on the loop.
+    pub fn open_file_later(&mut self, col: ColumnId, from: Option<WindowId>, dir: &Path, name: &str, select_line: Option<usize>, then: impl FnOnce(&mut Server, Result<Proposal, String>) -> Vec<Proposal> + Send + 'static) {
+        let path = resolve(dir, name);
+        let key = path.clone();
+        self.disk(
+            key,
+            Box::new(move || {
+                let r = open_file_now(col, from, &path, select_line).map_err(|e| format!("{}: {e}", path.display()));
+                Box::new(move |s: &mut Server, _: &Node| then(s, r))
+            }),
+        );
+    }
+
+    /// Land at `loc` once its window is there (after the proposals that
+    /// open it): the host does it (`take_lands`).
+    pub fn land_later(&mut self, loc: Loc) {
+        self.lands.push(loc);
+    }
+
+    /// The places to land since the last call.
+    pub fn take_lands(&mut self) -> Vec<Loc> {
+        std::mem::take(&mut self.lands)
     }
 
     // ---- terminals ------------------------------------------------------------
@@ -537,6 +726,31 @@ impl Server {
             .filter_map(|&t| view.state.windows.values().find(|w| w.body == Body::Term(t)).map(|w| (t, w.id)))
             .collect();
         for (id, w) in ready {
+            // off the event loop, the shell starts once its directory is
+            // found to answer: spawning waits for the child's chdir, which
+            // on a mount that does not answer never returns (issue 34)
+            if self.plumb_later && !self.term_dirs.get(&id).is_some_and(|c| *c) {
+                if !self.term_dirs.contains_key(&id) {
+                    self.term_dirs.insert(id, false);
+                    // what is typed meanwhile is the shell's once it starts
+                    self.held_input.entry(id).or_default();
+                    let dir = self.pending_terms[&id].dir.clone();
+                    self.disk(
+                        dir.clone(),
+                        Box::new(move || {
+                            let _ = std::fs::metadata(&dir);
+                            Box::new(move |s: &mut Server, _: &Node| {
+                                if let Some(c) = s.term_dirs.get_mut(&id) {
+                                    *c = true;
+                                }
+                                Vec::new()
+                            })
+                        }),
+                    );
+                }
+                continue;
+            }
+            self.term_dirs.remove(&id);
             let Some(p) = self.pending_terms.remove(&id) else { continue };
             let mut env = self.env.clone();
             env.push(("winid".into(), w.0.to_string()));
@@ -549,8 +763,16 @@ impl Server {
                     }
                     self.terms.insert(id, host);
                     self.windowed.insert(id);
+                    for input in self.held_input.remove(&id).unwrap_or_default() {
+                        match input {
+                            TermInput::Key(k) => self.term_key(log, id, &k),
+                            TermInput::Type(t) => self.term_type(log, id, &t),
+                            TermInput::Paste(t) => self.term_paste(log, id, &t),
+                        }
+                    }
                 }
                 Err(e) => {
+                    self.held_input.remove(&id);
                     let _ = self.node.append(log, Shard::Term(id), Op::Term(TermOp::Exit { status: 1 }));
                     let _ = self.node.errors(log, None, &format!("Newterm: {e}\n"));
                 }
@@ -589,6 +811,10 @@ impl Server {
     /// Keys go to the live screen: a terminal scrolled back comes back
     /// to the bottom first (its rows are republished by the next event).
     pub fn term_key(&mut self, log: &mut Log, id: TermId, key: &TermKey) {
+        if let Some(held) = self.held_input.get_mut(&id) {
+            held.push(TermInput::Key(key.clone()));
+            return;
+        }
         if let Some(h) = self.terms.get_mut(&id) {
             let scrolled = h.scroll_to_bottom();
             h.key(key);
@@ -600,6 +826,10 @@ impl Server {
 
     /// Type text into a terminal, as `Send` and B2 do: what is sent runs.
     pub fn term_type(&mut self, log: &mut Log, id: TermId, text: &str) {
+        if let Some(held) = self.held_input.get_mut(&id) {
+            held.push(TermInput::Type(text.to_string()));
+            return;
+        }
         if let Some(h) = self.terms.get_mut(&id) {
             let scrolled = h.scroll_to_bottom();
             h.type_in(text);
@@ -610,6 +840,10 @@ impl Server {
     }
 
     pub fn term_paste(&mut self, log: &mut Log, id: TermId, text: &str) {
+        if let Some(held) = self.held_input.get_mut(&id) {
+            held.push(TermInput::Paste(text.to_string()));
+            return;
+        }
         if let Some(h) = self.terms.get_mut(&id) {
             let scrolled = h.scroll_to_bottom();
             h.paste(text);
@@ -778,7 +1012,7 @@ impl Server {
     /// Terminal output goes straight to the term shard; shell results
     /// become proposals.
     pub fn pump(&mut self, log: &mut Log, view: &Node, ev: ServerEvent) -> Vec<Proposal> {
-        let mut props = Vec::new();
+        let mut props = self.take_done(view);
         // a client's colours are the terminal's: it answers a program
         // asking (OSC 4, 10, 11) from them, and resolves its cells
         // against them
@@ -796,10 +1030,12 @@ impl Server {
             }
             ServerEvent::Rescan => self.rescan(view),
             ServerEvent::Looked(l) => props.extend(self.looked(view, l)),
+            ServerEvent::Disk => {} // taken in above
             ServerEvent::Term(id, ev) => {
                 let Some(h) = self.terms.get_mut(&id) else { return props };
                 let was = h.window_place();
                 let mut status_changed = false;
+                let mut check_dir = None;
                 match ev {
                     // the screen changed; the publish below carries it
                     TermEvent::Wakeup | TermEvent::Bell => {}
@@ -906,9 +1142,10 @@ impl Server {
                     // OSC 7: the directory, for the name and for B2/B3 there
                     TermEvent::Cwd(s) => {
                         if let Some(p) = term::cwd_path(&s) {
-                            if p.is_dir() {
-                                h.dir = p.clone();
-                            }
+                            // the directory commands there run in, once it
+                            // is found to be one here (a remote shell's may
+                            // not be), looked at off the event loop (below)
+                            check_dir = Some(p.clone());
                             h.cwd = Some(p);
                         }
                     }
@@ -929,6 +1166,23 @@ impl Server {
                     }
                 }
                 self.publish_term(log, id);
+                if let Some(dir) = check_dir {
+                    self.disk(
+                        dir.clone(),
+                        Box::new(move || {
+                            let is_dir = dir.is_dir();
+                            Box::new(move |s: &mut Server, _: &Node| {
+                                if let Some(h) = s.terms.get_mut(&id).filter(|_| is_dir) {
+                                    // (unless it has moved on since)
+                                    if h.cwd.as_ref() == Some(&dir) {
+                                        h.dir = dir;
+                                    }
+                                }
+                                Vec::new()
+                            })
+                        }),
+                    );
+                }
             }
             ServerEvent::ProcStarted { pid, name, cmd, dir, ctx, kind, out } => {
                 self.procs.push(MetaOp::ProcStart { pid, name, cmd, dir, origin: ctx, kind, out, started: now_secs() });
@@ -1238,6 +1492,7 @@ impl Server {
     /// `view`. Returns the proposals that carry the results.
     pub fn poll_execs(&mut self, log: &mut Log, view: &Node) -> Vec<Proposal> {
         self.sync_watches(view);
+        let mut props = self.take_done(view);
         let mut todo: Vec<(ExecCtx, Seq, String, ExecAt)> = Vec::new();
         for (w, win) in &view.state.windows {
             for (seq, e) in &win.execs {
@@ -1251,22 +1506,28 @@ impl Server {
                 todo.push((*ctx, *seq, e.text.clone(), e.at));
             }
         }
-        let mut props = Vec::new();
         for (ctx, seq, text, at) in todo {
             self.performed.insert((ctx, seq));
             let r = self.perform(log, view, ctx, seq, &text, at);
             self.flush_procs(log);
             match r {
-                Ok(Some(mut p)) => {
-                    props.append(&mut p);
-                    props.push(Proposal::Status { ctx, exec: seq, status: ExecStatusOp::Done });
-                }
+                Ok(Some(p)) => props.extend(self.exec_result(view, ctx, seq, p, None)),
                 Ok(None) => {} // asynchronous; status comes with the result
-                Err(reason) => {
-                    let dir = self.dir_of(view, ctx).to_string_lossy().to_string();
-                    props.push(Proposal::Errors { dir: Some(dir), text: format!("{reason}\n") });
-                    props.push(Proposal::Status { ctx, exec: seq, status: ExecStatusOp::Failed(reason) });
-                }
+                Err(reason) => props.extend(self.exec_result(view, ctx, seq, Vec::new(), Some(reason))),
+            }
+        }
+        props
+    }
+
+    /// An exec's result: what it proposes, then its status, and an error
+    /// in +Errors if it failed.
+    fn exec_result(&self, view: &Node, ctx: ExecCtx, seq: Seq, mut props: Vec<Proposal>, error: Option<String>) -> Vec<Proposal> {
+        match error {
+            None => props.push(Proposal::Status { ctx, exec: seq, status: ExecStatusOp::Done }),
+            Some(reason) => {
+                let dir = self.dir_of(view, ctx).to_string_lossy().to_string();
+                props.push(Proposal::Errors { dir: Some(dir), text: format!("{reason}\n") });
+                props.push(Proposal::Status { ctx, exec: seq, status: ExecStatusOp::Failed(reason) });
             }
         }
         props
@@ -1324,33 +1585,50 @@ impl Server {
                 self.run_edit(view, w, seq, text[cmd.len()..].trim(), dir)?;
                 return Ok(None);
             }
+            // what touches the disk is done off the event loop, so a file
+            // that does not answer holds up only this exec (issue 34)
             "Put" => {
                 let w = win.ok_or("Put needs a window")?;
-                props.append(&mut self.put(view, w, arg)?);
+                let job = self.put(view, w, arg)?;
+                self.exec_disk(ctx, seq, vec![job]);
+                return Ok(None);
             }
             "Putall" => {
+                let mut jobs = Vec::new();
                 for (w, x) in &view.state.windows {
                     let dirty = x
                         .body_buffer()
                         .and_then(|b| view.state.buffer(b).ok())
                         .is_some_and(|b| b.dirty() && !b.name.is_empty() && b.kind == WinKind::File && !b.scratch);
                     if dirty {
-                        props.append(&mut self.put(view, *w, None)?);
+                        jobs.push(self.put(view, *w, None)?);
                     }
+                }
+                if !jobs.is_empty() {
+                    self.exec_disk(ctx, seq, jobs);
+                    return Ok(None);
                 }
             }
             "Get" => {
                 let w = win.ok_or("Get needs a window")?;
-                props.push(self.get(view, w)?);
+                let job = self.get(view, w)?;
+                self.exec_disk(ctx, seq, vec![job]);
+                return Ok(None);
             }
             "New" => {
                 let name = arg.ok_or("New needs a name here")?;
                 let path = resolve(&dir, name);
-                if path.exists() {
-                    props.push(self.open_file(col, win, &dir, name, None)?);
-                } else {
-                    props.push(Proposal::NewWindow { col, name: path.to_string_lossy().to_string(), label: None, scratch: false, diagnostic: false });
-                }
+                let key = path.clone();
+                let job: ExecJob = Box::new(move || {
+                    let p = if path.exists() {
+                        open_file_now(col, win, &path, None).map_err(|e| format!("{}: {e}", path.display()))
+                    } else {
+                        Ok(Proposal::NewWindow { col, name: path.to_string_lossy().to_string(), label: None, scratch: false, diagnostic: false })
+                    };
+                    Box::new(move |_: &mut Server| p.map(|p| vec![p]))
+                });
+                self.exec_disk(ctx, seq, vec![(key, job)]);
+                return Ok(None);
             }
             "Newterm" => {
                 // `Newterm cmd args`: the terminal runs that instead of a shell
@@ -1379,18 +1657,28 @@ impl Server {
                 // by Load (the daemon keeps its own as it goes)
                 let path = arg.map(|a| resolve(&dir, a)).unwrap_or_else(default_dump);
                 let text = serde_json::to_vec_pretty(&self.dump(view)).map_err(|e| e.to_string())?;
-                std::fs::write(&path, text).map_err(|e| format!("Dump: {}: {e}", path.display()))?;
+                let key = path.clone();
+                let job: ExecJob = Box::new(move || {
+                    let r = std::fs::write(&path, text).map_err(|e| format!("Dump: {}: {e}", path.display()));
+                    Box::new(move |_: &mut Server| r.map(|_| Vec::new()))
+                });
+                self.exec_disk(ctx, seq, vec![(key, job)]);
+                return Ok(None);
             }
             "Load" => {
                 // acme's Load: here, a session of its own made from the
                 // dump, which the UI goes to (`take_loads`)
                 let path = arg.map(|a| resolve(&dir, a)).unwrap_or_else(default_dump);
-                let bytes = std::fs::read(&path).map_err(|e| format!("Load: {}: {e}", path.display()))?;
-                let d: apex_core::dump::Dump = serde_json::from_slice(&bytes).map_err(|e| format!("Load: {}: not a dump: {e}", path.display()))?;
-                if d.version > apex_core::dump::VERSION {
-                    return Err(format!("Load: {}: a dump of a later apex", path.display()));
-                }
-                self.loads.push(d);
+                let key = path.clone();
+                let job: ExecJob = Box::new(move || {
+                    let r = read_dump(&path);
+                    Box::new(move |s: &mut Server| {
+                        s.loads.push(r?);
+                        Ok(Vec::new())
+                    })
+                });
+                self.exec_disk(ctx, seq, vec![(key, job)]);
+                return Ok(None);
             }
             "Send" => {
                 // acme's sendx for a terminal: the snarf buffer, with a
@@ -1556,7 +1844,12 @@ impl Server {
     fn spawn_shell_as(&mut self, name: String, ctx: ExecCtx, exec: Option<Seq>, cmd: String, dir: PathBuf, stdin: Option<String>, mode: ShellMode, env: Vec<(String, String)>) {
         let tx = self.tx.clone();
         let running = self.running.clone();
+        let cwd = self.cwd.clone();
         std::thread::spawn(move || {
+            // a window's directory that is not there (a new file's, not
+            // made yet): the session's instead. Looked at here, off the
+            // event loop, as `dir_of` goes by the name alone
+            let dir = if dir.is_dir() { dir } else { cwd };
             // acme's waitthread: the process is the session's while it
             // runs, said so as soon as it has a pid, before it can end
             let (tx2, kind, out, dir2) = (tx.clone(), if matches!(name.as_str(), "profile" | "attach") { ProcKind::Script } else { ProcKind::Command }, proc_out(&mode), dir.display().to_string());
@@ -1659,21 +1952,7 @@ impl Server {
     /// each in the fragment's directory starting with its last part,
     /// sorted, with whether it is a directory; or why there are none.
     pub fn candidates(&self, dir: &Path, prefix: &str) -> Result<Vec<(String, bool)>, String> {
-        let (dirpart, base) = match prefix.rsplit_once('/') {
-            Some((d, b)) => (if d.is_empty() { "/".to_string() } else { d.to_string() }, b.to_string()),
-            None => (String::new(), prefix.to_string()),
-        };
-        let where_ = if dirpart.is_empty() { dir.to_path_buf() } else { resolve(dir, &dirpart) };
-        let mut names: Vec<(String, bool)> = std::fs::read_dir(&where_)
-            .map_err(|e| format!("{}: {e}", where_.display()))?
-            .filter_map(|e| e.ok())
-            // a dot file only when the fragment asks for one
-            .filter(|e| base.starts_with('.') || !e.file_name().to_string_lossy().starts_with('.'))
-            .map(|e| (e.file_name().to_string_lossy().to_string(), e.path().is_dir()))
-            .filter(|(n, _)| n.starts_with(&base))
-            .collect();
-        names.sort();
-        Ok(names)
+        candidates(dir, prefix)
     }
 
     /// The plumbing rules a session starts with, owned by the session at
@@ -1775,16 +2054,69 @@ impl Server {
             Some(w) => (view.window_path(w), view.window_kind(w)),
             None => (String::new(), WinKind::File),
         };
-        // acme's expand, here where the files are: from the pointer (a
-        // click), or over what was swept or selected, the text B3 takes
-        // and whether it names a file; the rules see that text
-        let mut req = req;
+        let base = Bindings { groups: Vec::new(), file: String::new(), dir: String::new(), win: String::new(), line: String::new(), sel: String::new() };
+        self.plumbs.insert(id, Plumb { req: req.clone(), dir, name, kind, base, remaining: Vec::new(), file: None, trace: Vec::new(), failed: false, unexpanded: Some(req), known: HashMap::new(), needs: Vec::new() });
+        (id, self.plumb_expand(view, id))
+    }
+
+    /// The daemon's event loop must not wait on the disk: plumbing's
+    /// checks are made off it, and a walk waits for them (`PlumbStep::Wait`).
+    pub fn off_loop(&mut self) {
+        self.plumb_later = true;
+    }
+
+    /// Walks' next steps since the last call, now that what they waited
+    /// on is back.
+    pub fn take_plumb_steps(&mut self) -> Vec<(u64, PlumbStep)> {
+        std::mem::take(&mut self.plumb_steps)
+    }
+
+    /// The walk waits for its `needs` to be looked at off the event loop;
+    /// then it goes on from where it stopped.
+    fn plumb_wait(&mut self, id: u64) -> PlumbStep {
+        let needs = self.plumbs.get_mut(&id).map(|p| std::mem::take(&mut p.needs)).unwrap_or_default();
+        // a key of its own: the walk waits on no one else's disk work
+        let key = PathBuf::from(format!("\0plumb {id}"));
+        self.disk(
+            key,
+            Box::new(move || {
+                let found: Vec<(PathBuf, Option<PathKind>)> = needs.into_iter().map(|p| {
+                    let k = path_kind(&p);
+                    (p, k)
+                }).collect();
+                Box::new(move |s: &mut Server, view: &Node| {
+                    let Some(p) = s.plumbs.get_mut(&id) else { return Vec::new() };
+                    p.known.extend(found);
+                    let step = if p.unexpanded.is_some() { s.plumb_expand(view, id) } else { s.plumb_advance(view, id) };
+                    s.plumb_steps.push((id, step));
+                    Vec::new()
+                })
+            }),
+        );
+        PlumbStep::Wait
+    }
+
+    /// acme's expand, here where the files are: from the pointer (a
+    /// click), or over what was swept or selected, the text B3 takes and
+    /// whether it names a file; the rules see that text. Then the walk.
+    fn plumb_expand(&mut self, view: &Node, id: u64) -> PlumbStep {
+        let later = self.plumb_later;
+        let Some(p) = self.plumbs.get_mut(&id) else { return PlumbStep::Done(Vec::new()) };
+        let Some(mut req) = p.unexpanded.clone() else { return PlumbStep::Done(Vec::new()) };
+        let (dir, name) = (p.dir.clone(), p.name.clone());
+        let win = match req.ctx {
+            ExecCtx::Window(w) => Some(w),
+            _ => None,
+        };
         let mut file = None;
         let mut trace = Vec::new();
         let mut nothing = false;
         // a name is a file when a window is called it, or there is one
-        // on disk from here; `~/` is the home directory (`resolve`)
-        let is_file = |n: &str| n.is_empty() || view.state.windows.keys().any(|w| view.window_path(*w) == n) || resolve(&dir, n).exists();
+        // on disk from here; `~/` is the home directory (`resolve`). One
+        // not known yet counts as none, and is looked at before the walk
+        // goes on (then this is done again)
+        let walk = std::cell::RefCell::new(p);
+        let is_file = |n: &str| n.is_empty() || view.state.windows.keys().any(|w| view.window_path(*w) == n) || walk.borrow_mut().kind(&resolve(&dir, n), later).flatten().is_some();
         if let Some(at) = req.at.filter(|_| req.verb == "plumb") {
             if let Ok(buf) = view.state.buffer(at.buffer) {
                 let (q0, q1) = req.sel.map(|s| (s.q0, s.q1)).unwrap_or((at.q0, at.q0));
@@ -1833,8 +2165,13 @@ impl Server {
                 file = Some((target, addr));
             }
         }
+        let p = walk.into_inner();
+        if !p.needs.is_empty() {
+            return self.plumb_wait(id);
+        }
+        p.unexpanded = None;
         let sel = view.seltext.and_then(|v| view.selected_text(v).ok()).unwrap_or_default();
-        let base = Bindings {
+        p.base = Bindings {
             groups: Vec::new(),
             file: name.clone(),
             dir: dir.display().to_string(),
@@ -1842,14 +2179,14 @@ impl Server {
             line: String::new(),
             sel,
         };
-        let remaining: Vec<(RuleId, apex_core::state::Rule)> = apex_core::plumb::ordered(&view.state.meta.rules).into_iter().map(|(i, r)| (i, r.clone())).collect();
+        p.req = req;
+        p.file = file;
+        p.trace = trace;
         if nothing {
-            self.plumbs.insert(id, Plumb { req, dir, name, kind, base, remaining: Vec::new(), file, trace, failed: false });
-            return (id, if self.plumbs[&id].req.dry { self.plumb_trace(id) } else { self.plumb_finish(id, Vec::new()) });
+            return if p.req.dry { self.plumb_trace(id) } else { self.plumb_finish(id, Vec::new()) };
         }
-        self.plumbs.insert(id, Plumb { req, dir, name, kind, base, remaining, file, trace, failed: false });
-        let step = self.plumb_advance(view, id);
-        (id, step)
+        p.remaining = apex_core::plumb::ordered(&view.state.meta.rules).into_iter().map(|(i, r)| (i, r.clone())).collect();
+        self.plumb_advance(view, id)
     }
 
     /// The answer to an `Ask`/`AskTool` step: taken (`Ok`) or refused,
@@ -1901,6 +2238,7 @@ impl Server {
     }
 
     fn plumb_advance(&mut self, view: &Node, id: u64) -> PlumbStep {
+        let later = self.plumb_later;
         loop {
             let Some(p) = self.plumbs.get_mut(&id) else { return PlumbStep::Done(Vec::new()) };
             if p.remaining.is_empty() {
@@ -1930,20 +2268,32 @@ impl Server {
             };
             let mut b = p.base.clone();
             b.groups = groups;
-            if let Some(t) = &r.isfile {
-                let path = resolve(&p.dir, &expand(t, &b));
-                if !path.is_file() {
+            // what the rule asks of the disk, looked at off the event loop
+            // when it must be: the rule is tried again once it is known
+            let isfile = r.isfile.as_ref().map(|t| resolve(&p.dir, &expand(t, &b)));
+            let isdir = r.isdir.as_ref().map(|t| resolve(&p.dir, &expand(t, &b)));
+            let edit = match &r.action {
+                RuleAction::Edit(t) if !p.req.dry => Some(resolve(&p.dir, &split_line(&expand(t, &b)).0)),
+                _ => None,
+            };
+            let kinds: Vec<Option<Option<PathKind>>> = [&isfile, &isdir, &edit].iter().map(|q| q.as_ref().map(|q| p.kind(q, later)).unwrap_or(Some(None))).collect();
+            if kinds.iter().any(|k| k.is_none()) {
+                p.remaining.insert(0, (rid, rule.clone()));
+                return self.plumb_wait(id);
+            }
+            if let Some(path) = &isfile {
+                if kinds[0] != Some(Some(PathKind::File)) {
                     p.trace.push(format!("{who}: {} is not a file", path.display()));
                     continue;
                 }
             }
-            if let Some(t) = &r.isdir {
-                let path = resolve(&p.dir, &expand(t, &b));
-                if !path.is_dir() {
+            if let Some(path) = &isdir {
+                if kinds[1] != Some(Some(PathKind::Dir)) {
                     p.trace.push(format!("{who}: {} is not a directory", path.display()));
                     continue;
                 }
             }
+            let edit_exists = kinds[2].flatten().is_some();
             let dry = p.req.dry;
             let (ctx, dir) = (p.req.ctx, p.dir.clone());
             match &r.action {
@@ -1955,7 +2305,7 @@ impl Server {
                     }
                     let (path, line) = split_line(&target);
                     let full = resolve(&dir, &path);
-                    if !full.exists() {
+                    if !edit_exists {
                         p.trace.push(format!("{who}: {target}: no such file"));
                         continue;
                     }
@@ -2024,7 +2374,11 @@ impl Server {
             }
             let (path, line) = split_line(&text);
             let full = resolve(&dir, &path);
-            let prop = if full.exists() {
+            let exists = match self.plumbs.get_mut(&id).map(|p| p.kind(&full, later)) {
+                Some(None) => return self.plumb_wait(id),
+                k => k.flatten().flatten().is_some(),
+            };
+            let prop = if exists {
                 Proposal::Goto { loc: Loc { session: None, name: full.display().to_string(), pos: line.map(Pos::Line).unwrap_or(Pos::Keep) } }
             } else {
                 Proposal::Errors { dir: Some(dir.display().to_string()), text: format!("{text}: no such file\n") }
@@ -2199,6 +2553,22 @@ pub enum PlumbStep {
     AskTool { tool: String, rule: RuleId, ctx: ExecCtx, verb: String, text: String, dir: String, groups: Vec<String>, at: Option<Span>, sel: Option<Span> },
     /// A dry run's report.
     Trace(Vec<String>),
+    /// Waiting on the disk (`Server::off_loop`): the next step comes from
+    /// `take_plumb_steps`.
+    Wait,
+}
+
+/// What a path is, as far as plumbing's checks go: none when there is
+/// nothing there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PathKind {
+    File,
+    Dir,
+    Other,
+}
+
+fn path_kind(p: &Path) -> Option<PathKind> {
+    std::fs::metadata(p).ok().map(|m| if m.is_file() { PathKind::File } else if m.is_dir() { PathKind::Dir } else { PathKind::Other })
 }
 
 struct Plumb {
@@ -2214,6 +2584,33 @@ struct Plumb {
     trace: Vec<String>,
     /// A step neither took the word nor declined it: it never answered.
     failed: bool,
+    /// The request as it came, until the text at the pointer has been
+    /// expanded (which may wait on the disk).
+    unexpanded: Option<PlumbReq>,
+    /// What the walk has found the paths it asked about to be.
+    known: HashMap<PathBuf, Option<PathKind>>,
+    /// Paths asked about that are not known yet, to look at off the event
+    /// loop (`Server::off_loop`) before the walk goes on.
+    needs: Vec<PathBuf>,
+}
+
+impl Plumb {
+    /// What `path` is: known, or looked at now, or (`later`) noted in
+    /// `needs`, and none: the walk waits.
+    fn kind(&mut self, path: &Path, later: bool) -> Option<Option<PathKind>> {
+        if let Some(k) = self.known.get(path) {
+            return Some(*k);
+        }
+        if later {
+            if !self.needs.iter().any(|n| n == path) {
+                self.needs.push(path.to_path_buf());
+            }
+            return None;
+        }
+        let k = path_kind(path);
+        self.known.insert(path.to_path_buf(), k);
+        Some(k)
+    }
 }
 
 impl Server {
@@ -2276,8 +2673,14 @@ impl Server {
         if !path.is_dir() {
             return Err(format!("cd: {}: not a directory", path.display()));
         }
+        Ok(self.cd_to(path))
+    }
+
+    /// Change the session's current directory to `path`, known to be one
+    /// (the daemon looks off its event loop: `cd`'s check could block).
+    pub fn cd_to(&mut self, path: PathBuf) -> MetaOp {
         self.cwd = path.clone();
-        Ok(MetaOp::Cwd { host: term::sysname(), dir: with_slash(&path) })
+        MetaOp::Cwd { host: term::sysname(), dir: with_slash(&path) }
     }
 
     /// The session's place as it is: its record, for a session just made.
@@ -2755,6 +3158,44 @@ pub fn undeleted(exe: &Path) -> PathBuf {
         Some(p) => PathBuf::from(p),
         None => exe.to_path_buf(),
     }
+}
+
+/// The names that complete the path fragment `prefix` from `dir` (see
+/// `Server::candidates`).
+pub fn candidates(dir: &Path, prefix: &str) -> Result<Vec<(String, bool)>, String> {
+    let (dirpart, base) = match prefix.rsplit_once('/') {
+        Some((d, b)) => (if d.is_empty() { "/".to_string() } else { d.to_string() }, b.to_string()),
+        None => (String::new(), prefix.to_string()),
+    };
+    let where_ = if dirpart.is_empty() { dir.to_path_buf() } else { resolve(dir, &dirpart) };
+    let mut names: Vec<(String, bool)> = std::fs::read_dir(&where_)
+        .map_err(|e| format!("{}: {e}", where_.display()))?
+        .filter_map(|e| e.ok())
+        // a dot file only when the fragment asks for one
+        .filter(|e| base.starts_with('.') || !e.file_name().to_string_lossy().starts_with('.'))
+        .map(|e| (e.file_name().to_string_lossy().to_string(), e.path().is_dir()))
+        .filter(|(n, _)| n.starts_with(&base))
+        .collect();
+    names.sort();
+    Ok(names)
+}
+
+/// A window of `col` on the file or directory at `path`, read now.
+fn open_file_now(col: ColumnId, from: Option<WindowId>, path: &Path, select_line: Option<usize>) -> std::io::Result<Proposal> {
+    let (display, text) = read_path(path)?;
+    let hash = Text::new(&text).content_hash();
+    let kind = if display.ends_with('/') { WinKind::Dir } else { WinKind::File };
+    Ok(Proposal::OpenWindow { col, from, name: display, kind, text, hash, select_line, cover: None })
+}
+
+/// A dump `Load` can make a session of, read from `path`.
+fn read_dump(path: &Path) -> Result<apex_core::dump::Dump, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("Load: {}: {e}", path.display()))?;
+    let d: apex_core::dump::Dump = serde_json::from_slice(&bytes).map_err(|e| format!("Load: {}: not a dump: {e}", path.display()))?;
+    if d.version > apex_core::dump::VERSION {
+        return Err(format!("Load: {}: a dump of a later apex", path.display()));
+    }
+    Ok(d)
 }
 
 /// Read a file or directory listing; returns (display name, text) -- a

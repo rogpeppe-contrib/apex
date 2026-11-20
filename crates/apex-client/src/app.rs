@@ -6275,7 +6275,8 @@ fn plumb_local(server: &mut Server, node: &mut Node, log: &mut Log, req: PlumbRe
     loop {
         match step {
             PlumbStep::Done(props) | PlumbStep::Refused { props, .. } => return perform(node, log, props),
-            PlumbStep::Trace(_) => return None,
+            // (in-process, the disk is looked at here and now)
+            PlumbStep::Trace(_) | PlumbStep::Wait => return None,
             PlumbStep::Ask(apex_server::Proposal::ClientDo { verb, args }) => {
                 let r = client_do(&verb, &args);
                 step = server.plumb_next(node, id, r);

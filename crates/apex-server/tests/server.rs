@@ -76,10 +76,20 @@ fn open(server: &Server, log: &mut Log, node: &mut Node, col: ColumnId, dir: &st
 /// handed, then let it see the windows (a terminal's shell starts once
 /// its window is there).
 fn poll(server: &mut Server, log: &mut Log, node: &mut Node) -> usize {
-    let props = server.poll_execs(log, node);
-    let n = props.len();
-    perform(node, log, props);
-    server.close_orphan_terms(log, node);
+    let mut n = 0;
+    // what is done off the event loop (a Put's write, a Get's read)
+    // comes back here too, as the daemon has it on its next turn
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let props = server.poll_execs(log, node);
+        n += props.len();
+        perform(node, log, props);
+        server.close_orphan_terms(log, node);
+        if server.disk_out() == 0 || Instant::now() > deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
     n
 }
 
@@ -594,11 +604,33 @@ fn terminal_labels_name_the_window_and_its_shell_knows_the_session() {
     let slashed = |d: &std::path::Path| format!("{}/", d.display());
     type_(&mut server, &mut log, &format!("printf '\\033]7;file://somehost{}\\007'\r", a.display()));
     assert!(pump_until(&mut log, &mut node, &mut server, &mut rx, |n| path(n) == slashed(&a)), "path: {}", path(&node));
+    // (where commands run follows once the directory is found to be one,
+    // looked at off the event loop)
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while server.dir_of(&node, ExecCtx::Window(w)) != a && Instant::now() < deadline {
+        if let Ok(ev) = rx.try_recv() {
+            let props = server.pump(&mut log, &node, ev);
+            perform(&mut node, &mut log, props);
+        } else {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
     assert_eq!(label(&node), "x");
     assert_eq!(server.dir_of(&node, ExecCtx::Window(w)), a);
     // another directory: the path follows, the label stays
     type_(&mut server, &mut log, &format!("printf '\\033]7;file://somehost{}\\007'\r", b.display()));
     assert!(pump_until(&mut log, &mut node, &mut server, &mut rx, |n| path(n) == slashed(&b)), "path: {}", path(&node));
+    // (where commands run follows once the directory is found to be one,
+    // looked at off the event loop)
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while server.dir_of(&node, ExecCtx::Window(w)) != b && Instant::now() < deadline {
+        if let Ok(ev) = rx.try_recv() {
+            let props = server.pump(&mut log, &node, ev);
+            perform(&mut node, &mut log, props);
+        } else {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
     assert_eq!(server.dir_of(&node, ExecCtx::Window(w)), b);
     // an xterm title is the label; once OSC 7 has spoken, nothing else is the path
     type_(&mut server, &mut log, "printf '\\033]2;hello\\007'\r");
@@ -1651,6 +1683,111 @@ fn a_look_that_crossed_a_put_does_not_undo_it() {
     assert_eq!(server.looks_out(), 0);
     assert_eq!(body_text(&node, w), "three\n");
     assert!(!node.state.buffer(b).unwrap().dirty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Get on a file that does not answer (a FIFO with no writer) holds up
+/// that exec only: the server goes on with others, and the text comes
+/// once the file can be read (issue 34).
+#[test]
+fn a_get_that_blocks_holds_up_only_itself() {
+    let (mut log, mut node, col, mut server, _rx) = session();
+    let dir = std::env::temp_dir().join(format!("apex-get-blocked-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let fifo = dir.join("stuck");
+    let _ = std::fs::remove_file(&fifo);
+    assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+    let w = node.new_window(&mut log, col, fifo.to_str().unwrap(), "before\n").unwrap();
+    node.exec(&mut log, ExecCtx::Window(w), "Get").unwrap();
+    let start = Instant::now();
+    let props = server.poll_execs(&mut log, &node);
+    perform(&mut node, &mut log, props);
+    assert!(start.elapsed() < Duration::from_secs(1), "the server waited on the file: {:?}", start.elapsed());
+    assert_eq!(server.disk_out(), 1);
+    assert_eq!(exec_status(&node, w), ExecStatus::Pending);
+    // another window's exec goes ahead meanwhile
+    let other = node.new_window(&mut log, col, "/tmp/apex-other", "").unwrap();
+    node.exec(&mut log, ExecCtx::Window(other), "Kill nothing").unwrap();
+    let props = server.poll_execs(&mut log, &node);
+    perform(&mut node, &mut log, props);
+    assert_eq!(exec_status(&node, other), ExecStatus::Done);
+    // the file answers: the Get finishes
+    std::fs::write(&fifo, "after\n").unwrap();
+    poll(&mut server, &mut log, &mut node);
+    assert_eq!(body_text(&node, w), "after\n");
+    assert_eq!(exec_status(&node, w), ExecStatus::Done);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Two Puts of one file in a row are written in that order, whenever
+/// their writes finish: the file and the buffer end with the second.
+#[test]
+fn puts_of_one_file_land_in_order() {
+    let (mut log, mut node, col, mut server, _rx) = session();
+    let dir = std::env::temp_dir().join(format!("apex-put-order-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("f.txt");
+    std::fs::write(&path, "").unwrap();
+    let w = open(&server, &mut log, &mut node, col, &dir, "f.txt");
+    let b = node.state.window(w).unwrap().body_buffer().unwrap();
+    for text in ["first\n", "second\n", "third\n"] {
+        let len = node.state.buffer(b).unwrap().text.len();
+        node.replace_text(&mut log, b, 0, len, text).unwrap();
+        node.exec(&mut log, ExecCtx::Window(w), "Put").unwrap();
+        // started, not waited for
+        let props = server.poll_execs(&mut log, &node);
+        perform(&mut node, &mut log, props);
+    }
+    poll(&mut server, &mut log, &mut node);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "third\n");
+    assert_eq!(body_text(&node, w), "third\n");
+    assert!(!node.state.buffer(b).unwrap().dirty(), "clean: the last Put was of what it holds");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Off the event loop (`off_loop`, as the daemon has it), a plumb walk
+/// asks nothing of the disk itself: it waits while what it needs to know
+/// is looked at, then goes on from where it stopped (issue 34).
+#[test]
+fn a_plumb_walk_off_the_loop_waits_for_the_disk() {
+    let (mut log, mut node, _col, mut server, _rx) = session();
+    server.install_default_rules(&mut log);
+    node.catch_up(&log).unwrap();
+    server.off_loop();
+    let dir = std::env::temp_dir().join(format!("apex-plumb-later-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a.txt"), "one\ntwo\n").unwrap();
+    let walk = |server: &mut Server, log: &mut Log, node: &mut Node, text: &str| {
+        let req = apex_server::PlumbReq { ctx: ExecCtx::Top, text: text.into(), dir: Some(dir.clone()), verb: "plumb".into(), edit_only: false, dry: false, exec: None, at: None, sel: None, alt: None, reverse: false };
+        let (id, mut step) = server.plumb_start(node, req);
+        let mut waits = 0;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while matches!(step, apex_server::PlumbStep::Wait) {
+            waits += 1;
+            assert!(Instant::now() < deadline, "the walk never went on");
+            loop {
+                let props = server.poll_execs(log, node);
+                perform(node, log, props);
+                if let Some((_, next)) = server.take_plumb_steps().into_iter().find(|(i, _)| *i == id) {
+                    step = next;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        (waits, step)
+    };
+    // a file at a line: the walk waited, then opened it there
+    let (waits, step) = walk(&mut server, &mut log, &mut node, "a.txt:2");
+    assert!(waits > 0, "it looked at the disk on the loop");
+    match step {
+        apex_server::PlumbStep::Done(props) => assert!(props.iter().any(|p| matches!(p, Proposal::Goto { loc } if loc.name.ends_with("a.txt") && loc.pos == Pos::Line(2))), "{props:?}"),
+        other => panic!("{other:?}"),
+    }
+    // no such file: waited too, then looked for instead
+    let (waits, step) = walk(&mut server, &mut log, &mut node, "nothing.txt");
+    assert!(waits > 0);
+    assert!(matches!(step, apex_server::PlumbStep::Refused { .. }), "{step:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
