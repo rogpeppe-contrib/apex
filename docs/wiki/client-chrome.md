@@ -315,7 +315,7 @@ Blue and gold are fixed values, not the palette's accent. They sit on the blueâ€
 - A stalled link is given up on 15 s after the daemon last answered (`STALL_GIVE_UP`), but only if nothing is unconfirmed.
 - Offline retries follow `BACKOFF = [1, 2, 5, 10, 20, 30]` seconds, unless `hopeless(why)`: a protocol mismatch, a tab let go, or "not attached".
 
-`unconfirmed` counts, per shard this window leads, entries in the log beyond `link.acked`. Reconnecting would drop those edits. While the link is still open, `ask_reconnect` therefore asks first (`confirm_drop`, with "Reconnect anyway" or "Wait"). After a drop, a `lost_note` names the affected windows for 20 s.
+`unconfirmed` counts, per shard this window leads, entries in the log beyond `link.acked`. Reconnecting would drop those edits. `Link::connect` starts `acked` at the snapshot's sequence numbers, since what an attach brings is the daemon's already, so a fresh attach has nothing unconfirmed. While the link is still open, `ask_reconnect` asks first (`confirm_drop`, with "Reconnect anyway" or "Wait"). The question stays until it is answered or the edits are acked (`link_tick` withdraws it only when `unconfirmed` is empty). A link that still answers pings may not have taken them yet. After a drop, a `lost_note` names the affected windows for 20 s.
 
 Sources: [standing.rs:19-110](crates/apex-client/src/standing.rs#L19-L110), [standing.rs:112-273](crates/apex-client/src/standing.rs#L112-L273), [standing.rs:275-546](crates/apex-client/src/standing.rs#L275-L546), [pool.rs:439](crates/apex-client/src/pool.rs#L439), [shell.rs:306](crates/apex-client/src/shell.rs#L306)
 

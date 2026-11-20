@@ -261,7 +261,9 @@ impl Acme {
             changed = true;
         }
         // asked whether to drop edits that have since arrived: no question
-        if self.confirm_drop && (self.connected || self.unconfirmed().is_empty()) {
+        // (a link that answers pings may still not have taken them, so
+        // only their acks settle it)
+        if self.confirm_drop && self.unconfirmed().is_empty() {
             self.confirm_drop = false;
             changed = true;
         }

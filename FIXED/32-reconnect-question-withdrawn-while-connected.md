@@ -53,3 +53,22 @@ unconfirmed edits reconnects at once.
   `unconfirmed().is_empty()` withdraws the question.
 - Fixing issue 33 removes the common trigger, but the real case (edits
   in flight on a slow but live link) still needs this.
+
+## Fix
+
+`link_tick` withdraws the "drop edits?" question only when `unconfirmed()`
+is empty, i.e. when the edits it was about have been acknowledged. It no
+longer withdraws it just because the link is `connected`, which only means
+the link answers pings. With issue 33 fixed, a live link with nothing
+unconfirmed reconnects on the first press, without asking.
+
+Checked in the `run-ui` harness: `kill -STOP` the test daemon, Ctrl+N and
+type "unsent" (so there's an edit the daemon hasn't had), then
+Ctrl+Shift+R within the 8 s before the link counts as stalled. Two seconds
+later the banner is still up: "Attaching again drops edits the daemon has
+not yet had, in a window, home, the layout", with Reconnect anyway and Wait.
+After `kill -CONT` the edits are acked and the question goes by itself,
+with no reconnect. The old build showed no banner at all.
+
+No unit test: this is the client's tick, which needs a live window. (There
+is no harness for `Acme` outside a running app yet.)
